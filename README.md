@@ -30,11 +30,21 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 
 ## Installation
 
-### Prerequisites
+### One-Line Installer (macOS & Linux)
+
+```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/IsmeetXD/Stacy/main/install.sh)"
+```
+
+This downloads the matching release archive from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases), verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `stacy` into `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`.
+
+*(Windows users can download `stacy-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).)*
+
+### Build & Install from Source
+
+**Prerequisites:**
 - Rust toolchain (Edition 2024, installed via [rustup.rs](https://rustup.rs/))
 - `cmake` and a standard C compiler toolchain (required by `aws-lc-sys` for `rustls`)
-
-### Build & Install Locally
 
 ```sh
 # Build the release binary (outputs to target/release/stacy)
@@ -174,6 +184,8 @@ curl -s http://127.0.0.1:6800/jsonrpc \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"stacy.addUri","params":["token:mysecret",["https://example.com/file.iso"]]}'
 ```
+
+> **Security note:** Always pass `--rpc-secret` when combining `--enable-rpc` with `--rpc-listen-all`, since an unauthenticated RPC endpoint exposed on `0.0.0.0` allows remote clients to queue downloads and set output directories.
 
 ---
 
