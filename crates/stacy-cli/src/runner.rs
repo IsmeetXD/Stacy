@@ -109,7 +109,11 @@ async fn run_http_or_meta(
     progress: &ProgressHandle,
 ) -> Result<()> {
     let client = build_client(&options.into())?;
-    let probe = probe_url(&client, &urls[0], options).await?;
+    let mut cancel_rx = progress.cancel_receiver();
+    let probe = tokio::select! {
+        _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
+        res = probe_url(&client, &urls[0], options) => res?,
+    };
 
     let is_torrent = options.follow_torrent != FollowTorrentMode::False
         && (probe

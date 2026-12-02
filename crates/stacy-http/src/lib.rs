@@ -135,39 +135,97 @@ pub async fn probe_url(
     options: &stacy_core::TransferOptions,
 ) -> Result<HttpProbe> {
     let auth_header = resolve_basic_auth(url, options);
+    let max_attempts = options.retries;
+    let mut active_client = client.clone();
+
+    for attempt in 0..=max_attempts {
+        match probe_once(
+            &active_client,
+            url,
+            auth_header.as_deref(),
+            options.save_cookies.as_deref(),
+        )
+        .await
+        {
+            Ok(probe) => return Ok(probe),
+            Err(ProbeFailure::HttpStatus(status))
+                if status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS =>
+            {
+                return Err(StacyError::Protocol(format!(
+                    "HTTP server returned {status} for {url}"
+                )));
+            }
+            Err(err) => {
+                if attempt >= max_attempts {
+                    return Err(err.into_error(url));
+                }
+                let backoff_ms = (300 * (attempt as u64 + 1)).min(3000);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                // Switch to a fresh HTTP/1.1 client on retry to bypass stalled HTTP/2 or pooled sockets.
+                active_client = build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
+            }
+        }
+    }
+    unreachable!("loop always returns on attempt >= max_attempts")
+}
+
+enum ProbeFailure {
+    Transport(String),
+    HttpStatus(StatusCode),
+}
+
+impl ProbeFailure {
+    fn into_error(self, url: &Url) -> StacyError {
+        match self {
+            Self::Transport(msg) => StacyError::Protocol(msg),
+            Self::HttpStatus(status) => {
+                StacyError::Protocol(format!("HTTP server returned {status} for {url}"))
+            }
+        }
+    }
+}
+
+async fn probe_once(
+    client: &Client,
+    url: &Url,
+    auth_header: Option<&str>,
+    save_cookies: Option<&Path>,
+) -> std::result::Result<HttpProbe, ProbeFailure> {
     let mut req = client.head(url.clone());
-    if let Some(ref auth) = auth_header {
+    if let Some(auth) = auth_header {
         req = req.header(AUTHORIZATION, auth);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| StacyError::Protocol(format!("HTTP HEAD failed for {url}: {e}")))?;
+    let head_err = match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            save_response_cookies(&resp, save_cookies);
+            return Ok(extract_probe(&resp));
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("HTTP HEAD failed for {url}: {e}")),
+    };
 
-    if resp.status().is_success() {
-        save_response_cookies(&resp, options.save_cookies.as_deref());
-        return Ok(extract_probe(&resp));
-    }
-
-    // Fallback: GET bytes=0-0 if HEAD is rejected (405/501/403).
+    // Fallback: GET bytes=0-0 if HEAD was rejected or failed at transport level.
     let mut get_req = client
         .get(url.clone())
         .header(RANGE, "bytes=0-0")
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
-    if let Some(ref auth) = auth_header {
+    if let Some(auth) = auth_header {
         get_req = get_req.header(AUTHORIZATION, auth);
     }
-    let get_resp = get_req
-        .send()
-        .await
-        .map_err(|e| StacyError::Protocol(format!("HTTP probe failed for {url}: {e}")))?;
+    let get_resp = get_req.send().await.map_err(|e| {
+        let msg = match head_err {
+            Some(ref h) => format!("{h}; HTTP GET fallback failed for {url}: {e}"),
+            None => format!("HTTP probe failed for {url}: {e}"),
+        };
+        ProbeFailure::Transport(msg)
+    })?;
+
     if !get_resp.status().is_success() && get_resp.status() != StatusCode::PARTIAL_CONTENT {
-        return Err(StacyError::Protocol(format!(
-            "HTTP server returned {} for {url}",
-            get_resp.status()
-        )));
+        return Err(ProbeFailure::HttpStatus(get_resp.status()));
     }
-    save_response_cookies(&get_resp, options.save_cookies.as_deref());
+    save_response_cookies(&get_resp, save_cookies);
     Ok(extract_probe(&get_resp))
 }
 
@@ -269,25 +327,74 @@ pub async fn download_range(
     Ok(Bytes::from(out))
 }
 
+async fn send_get_with_retries(
+    initial_client: &Client,
+    url: &Url,
+    options: &stacy_core::TransferOptions,
+    mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> Result<reqwest::Response> {
+    let auth_header = resolve_basic_auth(url, options);
+    let max_attempts = options.retries;
+    let mut active_client = initial_client.clone();
+
+    for attempt in 0..=max_attempts {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(StacyError::Cancelled);
+        }
+        let mut req = active_client.get(url.clone());
+        if let Some(ref auth) = auth_header {
+            req = req.header(AUTHORIZATION, auth);
+        }
+
+        let send_res = if let Some(rx) = cancel_rx.as_deref_mut() {
+            tokio::select! {
+                _ = rx.changed() => return Err(StacyError::Cancelled),
+                res = req.send() => res,
+            }
+        } else {
+            req.send().await
+        };
+
+        let failure = match send_res {
+            Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                {
+                    return Err(StacyError::Protocol(format!(
+                        "HTTP server returned {status} for {url}"
+                    )));
+                }
+                StacyError::Protocol(format!("HTTP server returned {status} for {url}"))
+            }
+            Err(e) => StacyError::Protocol(format!("HTTP GET failed for {url}: {e}")),
+        };
+
+        if attempt >= max_attempts {
+            return Err(failure);
+        }
+        let backoff_ms = (300 * (attempt as u64 + 1)).min(3000);
+        if let Some(rx) = cancel_rx.as_deref_mut() {
+            tokio::select! {
+                _ = rx.changed() => return Err(StacyError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+        active_client = build_http1_client(&options.into()).unwrap_or_else(|_| initial_client.clone());
+    }
+    unreachable!("loop always returns on attempt >= max_attempts")
+}
+
 pub async fn download_to_memory(
     url: &Url,
     options: &stacy_core::TransferOptions,
 ) -> Result<(Vec<u8>, HttpProbe)> {
     let client = build_client(&options.into())?;
-    let mut req = client.get(url.clone());
-    if let Some(auth) = resolve_basic_auth(url, options) {
-        req = req.header(AUTHORIZATION, auth);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| StacyError::Protocol(format!("HTTP GET failed for {url}: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(StacyError::Protocol(format!(
-            "HTTP server returned {} for {url}",
-            resp.status()
-        )));
-    }
+    let resp = send_get_with_retries(&client, url, options, None).await?;
     let probe = extract_probe(&resp);
     let data = resp
         .bytes()
@@ -307,8 +414,16 @@ pub async fn download_http(
     }
     let client = build_client(&options.into())?;
 
+    let mut cancel_rx = progress.cancel_receiver();
+    if progress.is_cancelled() {
+        return Err(StacyError::Cancelled);
+    }
+
     if in_memory_only {
-        let (bytes, probe) = download_to_memory(&urls[0], options).await?;
+        let (bytes, probe) = tokio::select! {
+            _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
+            res = download_to_memory(&urls[0], options) => res?,
+        };
         progress.set_total_length(bytes.len() as u64);
         progress.set_completed_length(bytes.len() as u64);
         return Ok(HttpDownloadOutcome {
@@ -318,7 +433,10 @@ pub async fn download_http(
         });
     }
 
-    let probe = probe_url(&client, &urls[0], options).await?;
+    let probe = tokio::select! {
+        _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
+        res = probe_url(&client, &urls[0], options) => res?,
+    };
     let filename = if let Some(ref custom) = options.out {
         sanitize_filename(custom)?
     } else if let Some(ref cd_name) = probe.suggested_filename {
@@ -430,6 +548,8 @@ async fn segmented_download(
                 fallback_client.clone()
             };
 
+            let mut cancel_rx = progress.cancel_receiver();
+
             loop {
                 if progress.is_cancelled() {
                     return Err(StacyError::Cancelled);
@@ -451,7 +571,15 @@ async fn segmented_download(
                         return Err(StacyError::Cancelled);
                     }
                     let target_url = &urls[(worker_id + attempt) % urls.len()];
-                    match download_range(&worker_client, target_url, offset, len, &options).await {
+                    let dl_res = tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            let mut guard = store.lock().await;
+                            guard.mark_missing(idx);
+                            return Err(StacyError::Cancelled);
+                        }
+                        res = download_range(&worker_client, target_url, offset, len, &options) => res,
+                    };
+                    match dl_res {
                         Ok(bytes) => break bytes,
                         Err(err) => {
                             attempt += 1;
@@ -464,7 +592,14 @@ async fn segmented_download(
                             worker_client = build_http1_client(&(&options).into())
                                 .unwrap_or_else(|_| fallback_client.clone());
                             let backoff_ms = (300 * attempt as u64).min(3000);
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            tokio::select! {
+                                _ = cancel_rx.changed() => {
+                                    let mut guard = store.lock().await;
+                                    guard.mark_missing(idx);
+                                    return Err(StacyError::Cancelled);
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
                         }
                     }
                 };
@@ -537,20 +672,8 @@ async fn stream_download(
             format!("File already exists: {}", out_path.display()),
         )));
     }
-    let mut req = client.get(url.clone());
-    if let Some(auth) = resolve_basic_auth(url, options) {
-        req = req.header(AUTHORIZATION, auth);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| StacyError::Protocol(format!("HTTP GET failed for {url}: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(StacyError::Protocol(format!(
-            "HTTP server returned {} for {url}",
-            resp.status()
-        )));
-    }
+    let mut cancel_rx = progress.cancel_receiver();
+    let resp = send_get_with_retries(client, url, options, Some(&mut cancel_rx)).await?;
     if let Some(len) = resp.content_length() {
         progress.set_total_length(len);
     }
@@ -559,7 +682,17 @@ async fn stream_download(
     let mut file = tokio::fs::File::create(out_path).await?;
     progress.set_connections(1);
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel_rx.changed() => {
+                progress.set_connections(0);
+                return Err(StacyError::Cancelled);
+            }
+            c = stream.next() => c,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         if progress.is_cancelled() {
             progress.set_connections(0);
             return Err(StacyError::Cancelled);
