@@ -39,6 +39,14 @@ pub struct HttpDownloadOutcome {
 }
 
 pub fn build_client(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
+    build_client_with_mode(options, false)
+}
+
+pub fn build_http1_client(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
+    build_client_with_mode(options, true)
+}
+
+fn build_client_with_mode(options: &TransferOptionsProxyRef<'_>, http1_only: bool) -> Result<Client> {
     let mut headers = HeaderMap::new();
     for raw in options.headers {
         if let Some((k, v)) = raw.split_once(':')
@@ -58,11 +66,17 @@ pub fn build_client(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
         headers.insert(COOKIE, val);
     }
 
+    let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
     let mut builder = Client::builder()
         .user_agent(options.user_agent)
         .default_headers(headers)
-        .timeout(Duration::from_secs(options.timeout_secs.max(1)))
+        .connect_timeout(io_timeout)
+        .read_timeout(io_timeout)
         .danger_accept_invalid_certs(!options.check_certificate);
+
+    if http1_only {
+        builder = builder.http1_only();
+    }
 
     if let Some(ca_path) = options.ca_certificate {
         let pem = std::fs::read(ca_path)?;
@@ -239,17 +253,20 @@ pub async fn download_range(
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
-    if bytes.len() as u64 != len {
+    let mut out = Vec::with_capacity(len as usize);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let part = chunk
+            .map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
+        out.extend_from_slice(&part);
+    }
+    if out.len() as u64 != len {
         return Err(StacyError::Protocol(format!(
             "Short HTTP range read: expected {len} bytes, got {}",
-            bytes.len()
+            out.len()
         )));
     }
-    Ok(bytes)
+    Ok(Bytes::from(out))
 }
 
 pub async fn download_to_memory(
@@ -361,7 +378,7 @@ async fn segmented_download(
         .min(options.max_connection_per_server.max(1) * urls.len())
         .max(1);
     let chunk_size = (total_length / (workers as u64 * 4))
-        .clamp(256 * 1024, 4 * 1024 * 1024)
+        .clamp(256 * 1024, 1024 * 1024)
         .min(total_length)
         .max(1);
 
@@ -395,7 +412,7 @@ async fn segmented_download(
 
     let mut handles = Vec::with_capacity(workers);
     for worker_id in 0..workers {
-        let client = client.clone();
+        let fallback_client = client.clone();
         let urls = urls.to_vec();
         let options = options.clone();
         let progress = progress.clone();
@@ -406,6 +423,13 @@ async fn segmented_download(
         let last_save = Arc::clone(&last_save);
 
         handles.push(tokio::spawn(async move {
+            // Give each worker its own HTTP/1.1 connection pool when splitting >1 so `-x N` opens N independent TCP streams.
+            let mut worker_client = if workers > 1 {
+                build_http1_client(&(&options).into()).unwrap_or_else(|_| fallback_client.clone())
+            } else {
+                fallback_client.clone()
+            };
+
             loop {
                 if progress.is_cancelled() {
                     return Err(StacyError::Cancelled);
@@ -427,7 +451,7 @@ async fn segmented_download(
                         return Err(StacyError::Cancelled);
                     }
                     let target_url = &urls[(worker_id + attempt) % urls.len()];
-                    match download_range(&client, target_url, offset, len, &options).await {
+                    match download_range(&worker_client, target_url, offset, len, &options).await {
                         Ok(bytes) => break bytes,
                         Err(err) => {
                             attempt += 1;
@@ -436,7 +460,11 @@ async fn segmented_download(
                                 guard.mark_missing(idx);
                                 return Err(err);
                             }
-                            tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                            // Rebuild worker client on failure so reset/broken connections are discarded.
+                            worker_client = build_http1_client(&(&options).into())
+                                .unwrap_or_else(|_| fallback_client.clone());
+                            let backoff_ms = (300 * attempt as u64).min(3000);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         }
                     }
                 };

@@ -105,7 +105,7 @@ impl Default for TransferOptions {
             allocation_mode: AllocationMode::Trunc,
             disk_cache_bytes: 0,
             max_open_files: 100,
-            retries: 3,
+            retries: 5,
             timeout_secs: 30,
             ftp_pasv: true,
             ftps_implicit: false,

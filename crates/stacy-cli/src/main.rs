@@ -481,8 +481,9 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
 async fn wait_with_progress(manager: &JobManager) -> Vec<stacy_core::JobSnapshot> {
     let mp = MultiProgress::new();
     let mut bars: std::collections::HashMap<String, ProgressBar> = std::collections::HashMap::new();
+    let mut eta_initialized: std::collections::HashSet<String> = std::collections::HashSet::new();
     let style = ProgressStyle::with_template(
-        "{prefix:.cyan.bold} [{bar:32.green/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, {msg})",
+        "{prefix:.cyan.bold} [{bar:28.green/dim}] {percent}% | {bytes}/{total_bytes} | {bytes_per_sec} | ETA {eta} | {msg}",
     )
     .unwrap()
     .progress_chars("=>-");
@@ -505,6 +506,9 @@ async fn wait_with_progress(manager: &JobManager) -> Vec<stacy_core::JobSnapshot
                 bar.set_length(snap.total_length);
             }
             bar.set_position(snap.completed_length);
+            if snap.completed_length > 0 && eta_initialized.insert(snap.gid.clone()) {
+                bar.reset_eta();
+            }
             bar.set_message(format!("{:?} {} conn", snap.status, snap.connections));
 
             if matches!(
