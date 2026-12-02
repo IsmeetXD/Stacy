@@ -1,0 +1,282 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+use stacy_core::{Checksum, HashAlgorithm, ProgressHandle, TransferOptions, hash_bytes};
+use stacy_http::{build_client, download_http, probe_url};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use url::Url;
+
+#[derive(Clone)]
+struct ServerState {
+    payload: Arc<Vec<u8>>,
+    digest_header: String,
+}
+
+async fn handle_file(State(state): State<ServerState>, headers: HeaderMap) -> impl IntoResponse {
+    let total = state.payload.len();
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = range_val.strip_prefix("bytes=")
+        && let Some((s, e)) = spec.split_once('-')
+        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+        && start <= end
+        && end < total
+    {
+        let slice = state.payload[start..=end].to_vec();
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        resp_headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+        );
+        resp_headers.insert("digest", state.digest_header.parse().unwrap());
+        return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(slice));
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    resp_headers.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+    resp_headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"artifact.bin\"".parse().unwrap(),
+    );
+    resp_headers.insert("digest", state.digest_header.parse().unwrap());
+    (
+        StatusCode::OK,
+        resp_headers,
+        Body::from(state.payload.as_ref().clone()),
+    )
+}
+
+#[tokio::test]
+async fn test_segmented_http_download_and_digest_verification() {
+    let payload: Vec<u8> = (0..(1500 * 1024)).map(|i| (i % 251) as u8).collect();
+    let digest = Sha256::digest(&payload);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+    let state = ServerState {
+        payload: Arc::new(payload.clone()),
+        digest_header: format!("SHA-256={b64}"),
+    };
+
+    let app = Router::new()
+        .route("/download", get(handle_file))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_http_test_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut options = TransferOptions::default();
+    options.dir = dir.clone();
+    options.split = 4;
+    options.min_split_size = 64 * 1024;
+
+    let (_tx, rx) = watch::channel(false);
+    let progress = ProgressHandle::new(rx);
+    let url = Url::parse(&format!("http://{addr}/download")).unwrap();
+
+    let outcome = download_http(&[url], &options, &progress, false)
+        .await
+        .unwrap();
+    let out_path = outcome.output_path.unwrap();
+    assert_eq!(out_path.file_name().unwrap(), "artifact.bin");
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[derive(Clone)]
+struct FlakyState {
+    payload: Arc<Vec<u8>>,
+    fail_once: Arc<AtomicUsize>,
+    mirror_url: String,
+}
+
+async fn handle_flaky(State(state): State<FlakyState>, headers: HeaderMap) -> impl IntoResponse {
+    let total = state.payload.len();
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(spec) = range_val.strip_prefix("bytes=")
+        && let Some((s, e)) = spec.split_once('-')
+        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+    {
+        if state.fail_once.fetch_add(1, Ordering::Relaxed) == 0 {
+            return (StatusCode::INTERNAL_SERVER_ERROR, HeaderMap::new(), Body::empty());
+        }
+        let slice = state.payload[start..=end].to_vec();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        h.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+        );
+        return (StatusCode::PARTIAL_CONTENT, h, Body::from(slice));
+    }
+
+    let mut h = HeaderMap::new();
+    h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    h.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"../../evil/safe.bin\"".parse().unwrap(),
+    );
+    h.insert(header::SET_COOKIE, "sid=xyz999; Path=/".parse().unwrap());
+    h.insert(
+        header::LINK,
+        format!("<{}>; rel=duplicate", state.mirror_url)
+            .parse()
+            .unwrap(),
+    );
+    (StatusCode::OK, h, Body::from(state.payload.as_ref().clone()))
+}
+
+#[tokio::test]
+async fn test_http_retry_cookies_sanitization_and_metalink_link_probe() {
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 233) as u8).collect();
+    let state = FlakyState {
+        payload: Arc::new(payload.clone()),
+        fail_once: Arc::new(AtomicUsize::new(0)),
+        mirror_url: "https://mirror.example/safe.bin".to_string(),
+    };
+    let app = Router::new()
+        .route("/file", get(handle_flaky))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_http_flaky_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cookie_file = dir.join("cookies.txt");
+
+    let mut options = TransferOptions::default();
+    options.dir = dir.clone();
+    options.split = 2;
+    options.min_split_size = 64 * 1024;
+    options.retries = 2;
+    options.save_cookies = Some(cookie_file.clone());
+
+    let url = Url::parse(&format!("http://{addr}/file")).unwrap();
+    let client = build_client(&(&options).into()).unwrap();
+    let probe = probe_url(&client, &url, &options).await.unwrap();
+    assert_eq!(probe.suggested_filename.as_deref(), Some("safe.bin"));
+    assert_eq!(
+        probe.metalink_links,
+        vec!["https://mirror.example/safe.bin".to_string()]
+    );
+
+    let (_tx, rx) = watch::channel(false);
+    let progress = ProgressHandle::new(rx);
+    let outcome = download_http(&[url.clone()], &options, &progress, false)
+        .await
+        .unwrap();
+    let out_path = outcome.output_path.unwrap();
+    assert_eq!(out_path.file_name().unwrap(), "safe.bin");
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+    assert!(std::fs::read_to_string(&cookie_file).unwrap().contains("sid\txyz999"));
+
+    // Verify checksum mismatch detection rejects bad digest cleanly.
+    let mut bad_opts = options.clone();
+    bad_opts.allow_overwrite = true;
+    bad_opts.checksum = Some(Checksum::new(
+        HashAlgorithm::Sha256,
+        hash_bytes(HashAlgorithm::Sha256, b"wrong"),
+    ));
+    let (_tx2, rx2) = watch::channel(false);
+    let err = download_http(&[url], &bad_opts, &ProgressHandle::new(rx2), false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Checksum mismatch"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 193) as u8).collect();
+
+    // Mirror 0: HEAD succeeds for probe, Range returns 503 Service Unavailable.
+    async fn handle_broken_range(State(p): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+        if headers.contains_key(header::RANGE) {
+            return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new(), Body::empty());
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        h.insert(header::CONTENT_LENGTH, p.len().to_string().parse().unwrap());
+        (StatusCode::OK, h, Body::empty())
+    }
+
+    async fn handle_healthy(State(p): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+        let total = p.len();
+        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+            && let Some(spec) = range_val.strip_prefix("bytes=")
+            && let Some((s, e)) = spec.split_once('-')
+            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+        {
+            let slice = p[start..=end].to_vec();
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}").parse().unwrap());
+            return (StatusCode::PARTIAL_CONTENT, h, Body::from(slice));
+        }
+        (StatusCode::OK, HeaderMap::new(), Body::from(p.as_ref().clone()))
+    }
+
+    let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a0 = l0.local_addr().unwrap();
+    let app0 = Router::new()
+        .route("/My%20File.bin", get(handle_broken_range))
+        .with_state(Arc::new(payload.clone()));
+    tokio::spawn(async move { axum::serve(l0, app0).await.unwrap() });
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let app1 = Router::new()
+        .route("/My%20File.bin", get(handle_healthy))
+        .with_state(Arc::new(payload.clone()));
+    tokio::spawn(async move { axum::serve(l1, app1).await.unwrap() });
+
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_http_mirror_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut options = TransferOptions::default();
+    options.dir = dir.clone();
+    options.split = 2;
+    options.min_split_size = 64 * 1024;
+    options.retries = 2;
+
+    let u0 = Url::parse(&format!("http://{a0}/My%20File.bin")).unwrap();
+    let u1 = Url::parse(&format!("http://{a1}/My%20File.bin")).unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let outcome = download_http(&[u0, u1], &options, &ProgressHandle::new(rx), false)
+        .await
+        .unwrap();
+    let out_path = outcome.output_path.unwrap();
+    assert_eq!(out_path.file_name().unwrap(), "My File.bin");
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

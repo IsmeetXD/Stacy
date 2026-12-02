@@ -1,0 +1,218 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use stacy_core::{
+    AllocationMode, BoxFuture, Checksum, DiskBackend, FileSpan, HashAlgorithm, JobManager,
+    JobRunner, JobSpec, JobStatus, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result,
+    TransferOptions, hash_bytes, lookup_netrc_file, parse_digest_header, parse_netrc,
+    parse_speed_limit, sanitize_filename, sanitize_relative_path,
+};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_test_{name}_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_path_traversal_rejection() {
+    assert!(sanitize_relative_path("../etc/passwd").is_err());
+    assert!(sanitize_relative_path("foo/../../bar").is_err());
+    assert!(sanitize_relative_path("/etc/passwd").is_err());
+    assert!(sanitize_relative_path("C:\\Windows\\System32").is_err());
+    assert!(sanitize_relative_path("a\0b").is_err());
+    assert_eq!(
+        sanitize_relative_path("folder/sub/file.bin").unwrap(),
+        PathBuf::from("folder/sub/file.bin")
+    );
+    assert_eq!(sanitize_filename("../evil.exe").unwrap(), "evil.exe");
+}
+
+#[test]
+fn test_checksum_and_digest_header() {
+    let data = b"stacy-download-engine";
+    let sha = hash_bytes(HashAlgorithm::Sha256, data);
+    let cs = Checksum::parse(&format!("sha-256={sha}")).unwrap();
+    cs.verify_bytes(data).unwrap();
+    assert!(cs.verify_bytes(b"tampered").is_err());
+
+    use base64::Engine as _;
+    let raw_sha256 = hex::decode(&sha).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw_sha256);
+    let parsed = parse_digest_header(&format!("SHA-256={b64}"));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].hex, sha);
+}
+
+#[test]
+fn test_netrc_parsing() {
+    let dir = temp_dir("netrc");
+    let netrc = dir.join(".netrc");
+    std::fs::write(
+        &netrc,
+        "# comment\nmachine example.com login alice password \"secret pass\"\ndefault login guest password anon\n",
+    )
+    .unwrap();
+    let entries = parse_netrc(&std::fs::read_to_string(&netrc).unwrap());
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        lookup_netrc_file(&netrc, "example.com"),
+        Some(("alice".to_string(), "secret pass".to_string()))
+    );
+    assert_eq!(
+        lookup_netrc_file(&netrc, "other.org"),
+        Some(("guest".to_string(), "anon".to_string()))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_piece_store_disk_and_resume() {
+    let dir = temp_dir("disk_resume");
+    let spans = vec![
+        FileSpan {
+            relative_path: PathBuf::from("a.bin"),
+            length: 6,
+            offset: 0,
+            selected: true,
+        },
+        FileSpan {
+            relative_path: PathBuf::from("sub/b.bin"),
+            length: 6,
+            offset: 6,
+            selected: true,
+        },
+    ];
+    let layout = PieceLayout {
+        total_length: 12,
+        piece_length: 4,
+        piece_hashes: vec![
+            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"0123")),
+            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"4567")),
+            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"89ab")),
+        ],
+        files: spans.clone(),
+    };
+
+    let backend = DiskBackend::new(&dir, &spans, 4, false).unwrap();
+    backend.prepare(AllocationMode::Trunc, true, false).unwrap();
+
+    let mut store = PieceStore::new(layout.clone());
+    assert_eq!(store.num_pieces(), 3);
+
+    let (idx0, off0, len0) = store.claim_next_missing().unwrap();
+    assert_eq!((idx0, off0, len0), (0, 0, 4));
+    store.verify_piece_data(idx0, b"0123").unwrap();
+    backend.write_at(off0, b"0123").unwrap();
+    store.mark_verified(idx0);
+
+    let (idx1, off1, len1) = store.claim_next_missing().unwrap();
+    assert_eq!((idx1, off1, len1), (1, 4, 4));
+    store.verify_piece_data(idx1, b"4567").unwrap();
+    backend.write_at(off1, b"4567").unwrap();
+    store.mark_verified(idx1);
+
+    let state_path = dir.join("job.stacy");
+    store.save_state(&state_path).unwrap();
+
+    let mut resumed = PieceStore::new(layout);
+    assert!(resumed.load_state(&state_path).unwrap());
+    assert_eq!(resumed.completed_bytes(), 8);
+    let (idx2, off2, len2) = resumed.claim_next_missing().unwrap();
+    assert_eq!((idx2, off2, len2), (2, 8, 4));
+    backend.write_at(off2, b"89ab").unwrap();
+    resumed.mark_verified(idx2);
+    assert!(resumed.is_complete());
+
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"012345");
+    assert_eq!(std::fs::read(dir.join("sub/b.bin")).unwrap(), b"6789ab");
+    assert_eq!(backend.read_at(4, 5).unwrap(), b"45678");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_speed_limit_and_rate_limiter() {
+    assert_eq!(parse_speed_limit("500K"), Some(500 * 1024));
+    assert_eq!(parse_speed_limit("2M"), Some(2 * 1024 * 1024));
+    assert_eq!(parse_speed_limit("0"), Some(0));
+
+    let limiter = RateLimiter::unlimited();
+    limiter.acquire(1024 * 1024).await;
+}
+
+#[test]
+fn test_disk_write_cache_coalescing_and_prealloc() {
+    let dir = temp_dir("disk_cache");
+    let spans = vec![FileSpan {
+        relative_path: PathBuf::from("cached.bin"),
+        length: 64,
+        offset: 0,
+        selected: true,
+    }];
+    let disk = DiskBackend::new_with_cache(&dir, &spans, 4, false, 1024).unwrap();
+    disk.prepare(AllocationMode::Prealloc, true, false).unwrap();
+    assert_eq!(std::fs::metadata(dir.join("cached.bin")).unwrap().len(), 64);
+
+    // Adjacent 16-byte writes stay buffered and coalesce before flush.
+    disk.write_at(0, b"0123456789abcdef").unwrap();
+    disk.write_at(16, b"ghijklmnopqrstuv").unwrap();
+    assert_eq!(disk.cached_bytes(), 32);
+
+    // Reads must overlay dirty cached bytes transparently.
+    assert_eq!(disk.read_at(8, 16).unwrap(), b"89abcdefghijklmn");
+
+    disk.flush().unwrap();
+    assert_eq!(disk.cached_bytes(), 0);
+    assert_eq!(
+        &std::fs::read(dir.join("cached.bin")).unwrap()[..32],
+        b"0123456789abcdefghijklmnopqrstuv"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+struct TestBtRunner;
+impl JobRunner for TestBtRunner {
+    fn run_job(
+        &self,
+        _spec: JobSpec,
+        _options: TransferOptions,
+        progress: ProgressHandle,
+    ) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            progress.set_info_hash("deadbeef".to_string());
+            progress.set_total_length(10);
+            progress.set_completed_length(10);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_job_manager_lifecycle_and_bt_event() {
+    let mgr = JobManager::new(Arc::new(TestBtRunner), 2);
+    let mut rx = mgr.subscribe_events();
+    let gid = mgr.enqueue(
+        JobSpec::Magnet {
+            uri: "magnet:?xt=urn:btih:248D0A1CD08284299DE78D5C1ED359BB46717D8C".to_string(),
+        },
+        TransferOptions::default(),
+    );
+    let snaps = mgr.wait_all().await;
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].gid, gid);
+    assert_eq!(snaps[0].status, JobStatus::Complete);
+
+    let mut methods = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        methods.push(ev.method);
+    }
+    assert!(methods.contains(&"stacy.onDownloadStart".to_string()));
+    assert!(methods.contains(&"stacy.onDownloadComplete".to_string()));
+    assert!(methods.contains(&"stacy.onBtDownloadComplete".to_string()));
+}

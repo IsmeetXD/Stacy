@@ -1,0 +1,15 @@
+[package]
+name = "stacy-ftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stacy-core.workspace = true
+tokio.workspace = true
+suppaftp.workspace = true
+url.workspace = true
+thiserror.workspace = true
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+rustls-platform-verifier = "0.7.1"

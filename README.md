@@ -1,0 +1,214 @@
+# stacy
+
+A fast, memory-safe, multi-protocol command-line download utility and JSON-RPC 2.0 daemon written in Rust.
+
+Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitTorrent**, and **Metalink** behind a single chunk/piece-oriented transfer engine with segmented downloading, checksum verification, reliable `.stacy` resume control files, and `aria2`-compatible JSON-RPC daemon support.
+
+---
+
+## Key Highlights
+
+- **100% Safe Rust Core & Parsers:** Enforces `#![forbid(unsafe_code)]` across `stacy-core` and all protocol crates (`stacy-http`, `stacy-ftp`, `stacy-sftp`, `stacy-bt`, `stacy-metalink`, `stacy-rpc`).
+- **Unified Piece & Storage Engine:** Coordinates concurrent workers across protocols into a shared `PieceStore` bitmap with atomic `<target>.stacy` resume state, OS-native preallocation (`F_PREALLOCATE` / `fallocate`), bounded file descriptor pooling, and an optional in-memory write-coalescing cache (`--disk-cache`).
+- **Multi-Source & Hybrid Swarming:** Supports multi-mirror HTTP failover, Metalink chunk verification with automatic mirror failover, BEP-19 Web-Seeding, and hybrid HTTP/FTP + BitTorrent transfers (`-T`).
+- **`aria2`-Compatible JSON-RPC 2.0 Daemon:** Exposes HTTP `POST /jsonrpc` and WebSocket `GET /jsonrpc` with token/bearer auth (`--rpc-secret`), CORS (`--rpc-allow-origin-all`), `system.multicall`, and live WebSocket event notifications.
+- **Secure by Default:** Rejects path traversal in torrent file lists, Metalink filenames, and `Content-Disposition` headers; verifies TLS certificates and SSH `~/.ssh/known_hosts` by default; enforces BEP-27 private torrent rules (`private = 1`); and binds RPC to `127.0.0.1` unless `--rpc-listen-all` is specified.
+
+---
+
+## Protocol Support
+
+| Protocol | Capabilities |
+| :--- | :--- |
+| **HTTP / HTTPS** | Segmented `Range` downloads (`-s`, `-x`, `-k`), `HEAD` / `GET 0-0` probe, multi-mirror failover, redirects, `Content-Disposition` filename sanitization, `gzip`/`deflate`/`brotli`, `rustls` TLS, custom CA (`--ca-certificate`) & client PEM identity (`--certificate`), Basic/Bearer auth, `.netrc`, Netscape cookie load/save, HTTP/SOCKS5 proxy (`--all-proxy`), RFC 3230 `Digest` verification, and RFC 6249 `Link: rel=duplicate` mirrors. |
+| **FTP / FTPS** | Passive (`PASV`/`EPSV`) default and active mode (`--ftp-active`), `SIZE` & `MDTM`, `REST` offset resume, explicit TLS (`AUTH TLS`), implicit FTPS (`--ftps-implicit` / port `990`), and `.netrc` / URI credentials. |
+| **SFTP** | SSH transport via `russh` + `russh-sftp` with explicit key (`--ssh-key`), `~/.ssh/id_ed25519` / `id_rsa`, `ssh-agent` (Unix), and password auth; strict `~/.ssh/known_hosts` verification (`--no-ssh-strict-host-key` to disable); concurrent chunked transfers over multiplexed SFTP channels with `.stacy` resume. |
+| **BitTorrent** | Local `.torrent`, remote `.torrent` URLs (`--follow-torrent`), Magnet URIs with BEP-9/10 `ut_metadata`, HTTP(S) & UDP trackers (BEP-15) with multi-tracker tiers, IPv4 & IPv6 Mainline DHT (BEP-5/32) with persisted routing cache, PEX (`ut_pex`), Local Peer Discovery (`--disable-lpd`), BEP-6 Fast Extension, RC4 Message Stream Encryption (`--bt-encryption`), rarest-first & endgame piece selection, optimistic unchoking, BEP-19 Web-Seeding, hybrid `-T`, selective downloads (`-S`, `--select-file`, `--index-out`), seeding limits (`--seed-time`, `--seed-ratio`, `--bt-seed-unverified`), and strict BEP-27 private torrent isolation. |
+| **Metalink** | Metalink v4 (RFC 5854), v3.0, and Metalink/HTTP (RFC 6249); mirror ranking by location (`--metalink-location`), protocol (`--metalink-preferred-protocol`), OS (`--metalink-os`), language (`--metalink-language`), and priority; per-chunk & whole-file checksum validation (`sha-512`, `sha-256`, `sha-1`, `md5`) with automatic mirror failover; and `metalink:metaurl` BitTorrent fallback. |
+
+---
+
+## Installation
+
+### Prerequisites
+- Rust toolchain (Edition 2024, installed via [rustup.rs](https://rustup.rs/))
+- `cmake` and a standard C compiler toolchain (required by `aws-lc-sys` for `rustls`)
+
+### Build & Install Locally
+
+```sh
+# Build the release binary (outputs to target/release/stacy)
+cargo build --release
+
+# Option A: Install to ~/.cargo/bin
+cargo install --path crates/stacy-cli
+
+# Option B: Symlink into Homebrew's bin on Apple Silicon macOS
+ln -sf "$(pwd)/target/release/stacy" /opt/homebrew/bin/stacy
+```
+
+Verify installation:
+
+```sh
+stacy --version
+```
+
+---
+
+## Usage Examples
+
+### HTTP(S), Checksums & Resume
+
+```sh
+# Segmented 8-connection download with automatic resume (.stacy state file)
+stacy -x 8 -s 8 -c "https://example.com/archive.tar.zst"
+
+# Download to a custom directory/filename with SHA-256 verification and 4 MiB write cache
+stacy -d ~/Downloads -o distro.iso --disk-cache=4M \
+  --checksum="sha-256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" \
+  "https://example.com/distro.iso"
+
+# Machine-readable JSON summary output (ideal for CI/CD)
+stacy --json -q "https://example.com/artifact.tar.gz"
+```
+
+### Batch Downloads & Mirrors
+
+```sh
+# Read targets from a file (one URL per line, or tab-separated mirror URLs on the same line)
+stacy -j 4 -x 4 -i urls.txt
+
+# Or pipe targets via stdin
+cat urls.txt | stacy -i -
+```
+
+### BitTorrent & Magnet URIs
+
+```sh
+# Download a .torrent file or Magnet URI and stop seeding immediately on completion
+stacy --seed-time=0 path/to/file.torrent
+stacy --seed-time=0 "magnet:?xt=urn:btih:248D0A1CD08284299DE78D5C1ED359BB46717D8C&dn=aria2"
+
+# Inspect files inside a .torrent or .meta4 before downloading
+stacy -S path/to/multi.torrent
+
+# Download only file indices 1-3 and remap index 2's output path
+stacy --select-file=1-3 --index-out="2=isos/custom.iso" path/to/multi.torrent
+
+# Hybrid HTTP mirror + BitTorrent swarm
+stacy -T path/to/file.torrent "https://mirror.example.com/file.iso"
+```
+
+### FTP / FTPS, SFTP & Metalink
+
+```sh
+# FTP / FTPS (uses ~/.netrc automatically if credentials are omitted from the URI)
+stacy "ftp://user:pass@ftp.example.com/pub/release.tar.gz"
+stacy "ftps://ftp.example.com/pub/release.tar.gz"
+
+# SFTP with SSH key or ssh-agent (strict ~/.ssh/known_hosts enabled by default)
+stacy -s 4 --ssh-key=~/.ssh/id_ed25519 "sftp://deploy@files.example.com/releases/app.tar.gz"
+
+# Metalink with preferred country and protocol
+stacy --metalink-location=us,de --metalink-preferred-protocol=https release.meta4
+```
+
+### Shell Completions & Man Page
+
+```sh
+# Generate shell completions (bash, zsh, fish)
+stacy --generate-completions zsh > _stacy
+
+# Generate troff man page
+stacy --generate-man > stacy.1
+```
+
+---
+
+## Configuration (`stacy.toml`)
+
+By default, `stacy` loads settings from `$XDG_CONFIG_HOME/stacy/stacy.toml` or `~/.config/stacy/stacy.toml` (override with `--conf-path` or skip with `--no-conf`). CLI flags always take precedence over config file values. In daemon mode (`--enable-rpc`), sending `SIGHUP` reloads `stacy.toml` dynamically without restarting active jobs.
+
+```toml
+dir = "/Users/alice/Downloads"
+split = 8
+max_connection_per_server = 8
+max_concurrent_downloads = 5
+max_download_limit = "0"
+max_upload_limit = "500K"
+disk_cache = "4M"
+check_certificate = true
+enable_dht = true
+bt_enable_lpd = true
+bt_encryption = "auto" # "auto" | "require" | "disable"
+seed_time = 0
+follow_torrent = "true" # "true" | "mem" | "false"
+rpc_listen_port = 6800
+rpc_secret = "change-me"
+rpc_allow_origin_all = false
+```
+
+---
+
+## JSON-RPC 2.0 Daemon Mode
+
+Start the embedded HTTP + WebSocket JSON-RPC server (binds to `127.0.0.1:6800` by default):
+
+```sh
+stacy --enable-rpc --rpc-listen-port=6800 --rpc-secret=mysecret --rpc-allow-origin-all
+```
+
+### Supported RPC Methods
+Both `stacy.*` and `aria2.*` method prefixes are supported (`aria2.*` formats responses using `aria2` stringified counters and structured `files` objects for drop-in frontend compatibility with tools such as **AriaNg** and **`aria2p`**):
+
+- **Queueing:** `addUri`, `addTorrent`, `addMetalink`
+- **Control:** `pause`, `forcePause`, `unpause`, `remove`, `forceRemove`, `pauseAll`, `forcePauseAll`, `unpauseAll`, `shutdown`, `forceShutdown`
+- **Inspection & Results:** `tellStatus`, `tellActive`, `tellWaiting`, `tellStopped`, `getFiles`, `getGlobalStat`, `getOption`, `getGlobalOption`, `getVersion`, `getSessionInfo`, `removeDownloadResult`, `purgeDownloadResult`
+- **Runtime Config & Batching:** `changeOption`, `changeGlobalOption`, `system.multicall`, and JSON-RPC 2.0 array batches
+- **WebSocket Events (`GET /jsonrpc`):** `stacy.onDownloadStart`, `stacy.onDownloadComplete`, `stacy.onBtDownloadComplete`, `stacy.onDownloadPause`, `stacy.onDownloadError`
+
+Example HTTP RPC call:
+
+```sh
+curl -s http://127.0.0.1:6800/jsonrpc \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"stacy.addUri","params":["token:mysecret",["https://example.com/file.iso"]]}'
+```
+
+---
+
+## Architecture
+
+`stacy` is structured as a modular Cargo workspace:
+
+| Crate | Responsibility |
+| :--- | :--- |
+| [`stacy-cli`](crates/stacy-cli) | `clap` CLI entrypoint, `stacy.toml` loader, `indicatif` TTY UI, signal handling, completions & man page generation |
+| [`stacy-core`](crates/stacy-core) | `JobManager`, `PieceStore`, `DiskBackend` (FD pool, `Prealloc`, `WriteCache`), `.stacy` state, `RateLimiter`, checksums, `.netrc`, path sanitization |
+| [`stacy-http`](crates/stacy-http) | Segmented HTTP(S) client, `HEAD`/`Range` probing, multi-mirror failover, cookies, proxies, `Digest` & `Link` parsing |
+| [`stacy-ftp`](crates/stacy-ftp) | FTP/FTPS passive & active transfers, `SIZE`/`MDTM`, `REST` resume, explicit & implicit TLS |
+| [`stacy-sftp`](crates/stacy-sftp) | SSH/SFTP client with key/`ssh-agent`/password auth, `known_hosts`, and multiplexed multi-channel chunk transfers |
+| [`stacy-bt`](crates/stacy-bt) | Bencode parser, HTTP/UDP trackers, IPv4/IPv6 DHT, LPD, PEX, `ut_metadata`, MSE/PSE RC4 encryption, BEP-6/19/27, seeding |
+| [`stacy-metalink`](crates/stacy-metalink) | Metalink v3/v4 XML parser, mirror ranking, per-piece verification & failover, `metaurl` fallback |
+| [`stacy-rpc`](crates/stacy-rpc) | `axum` HTTP + WebSocket JSON-RPC 2.0 server with `aria2.*` / `stacy.*` parity and CORS support |
+
+---
+
+## Development, Testing & Benchmarks
+
+```sh
+# Run the full unit and integration test suite across all crates
+cargo test --workspace
+
+# Build an optimized release binary
+cargo build --release
+
+# Run the core engine throughput benchmark (DiskBackend uncached vs. 4 MiB cache, SHA-256, PieceStore)
+cargo run --release -p stacy-core --example bench_engine
+```
+
+---
+
+## License
+
+Dual-licensed under **MIT OR Apache-2.0**. See [Cargo.toml](Cargo.toml) for workspace metadata.
