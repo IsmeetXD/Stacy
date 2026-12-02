@@ -36,7 +36,12 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading ${ARCHIVE} from ${REPO} (${VERSION})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+if ! curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"; then
+  echo "Failed to download ${BASE_URL}/${ARCHIVE}." >&2
+  echo "Check https://github.com/${REPO}/releases or build from source with Cargo:" >&2
+  echo "  cargo install --git https://github.com/${REPO} stacy-cli" >&2
+  exit 1
+fi
 curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 echo "Verifying SHA-256 checksum..."

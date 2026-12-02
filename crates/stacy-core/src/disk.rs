@@ -397,7 +397,7 @@ fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
 fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
     if len > 0 {
         let _ = nix::fcntl::fallocate(
-            file,
+            &*file,
             nix::fcntl::FallocateFlags::empty(),
             0,
             len as libc::off_t,
