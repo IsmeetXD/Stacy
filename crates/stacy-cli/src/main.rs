@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{CommandFactory, Parser, ValueEnum};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use stacy_bt::TorrentMeta;
@@ -79,247 +80,396 @@ impl From<AllocArg> for AllocationMode {
     }
 }
 
+include!(concat!(env!("OUT_DIR"), "/version_info.rs"));
+
+fn cli_styles() -> Styles {
+    Styles::styled()
+        .header(AnsiColor::Cyan.on_default() | Effects::BOLD)
+        .usage(AnsiColor::Cyan.on_default() | Effects::BOLD)
+        .literal(AnsiColor::Green.on_default() | Effects::BOLD)
+        .placeholder(AnsiColor::Yellow.on_default())
+        .valid(AnsiColor::Green.on_default())
+        .invalid(AnsiColor::Red.on_default() | Effects::BOLD)
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+}
+
+const LONG_ABOUT: &str = "\
+Fast, memory-safe multi-protocol CLI downloader and aria2-compatible JSON-RPC 2.0 daemon.
+
+Unifies HTTP(S), FTP/FTPS, SFTP, BitTorrent, and Metalink behind a segmented piece-oriented
+transfer engine with atomic .stacy resume state, OS-native preallocation, checksum validation,
+and multi-mirror failover.";
+
+const AFTER_HELP: &str = "\
+Examples:
+  stacy -x 8 -s 8 \"https://example.com/archive.tar.zst\"
+  stacy -d ~/Downloads -o distro.iso --checksum=\"sha-256=<hex>\" \"https://example.com/distro.iso\"
+  stacy -j 4 -i urls.txt
+  stacy --seed-time=0 \"magnet:?xt=urn:btih:...\"
+  stacy --enable-rpc --rpc-listen-port=6800 --rpc-secret=mysecret
+
+Configuration:
+  Loads $XDG_CONFIG_HOME/stacy/stacy.toml or ~/.config/stacy/stacy.toml by default.
+  Run `stacy --help` for full option details, config notes, and exit codes.";
+
+const AFTER_LONG_HELP: &str = "\
+Examples:
+  Segmented HTTP(S) download with resume, write cache, and SHA-256 verification:
+    stacy -x 8 -s 8 -d ~/Downloads -o distro.iso --disk-cache=4M \\
+      --checksum=\"sha-256=<hex>\" \"https://example.com/distro.iso\"
+
+  Batch queue from stdin (one target per line, or tab-separated mirror URLs):
+    cat urls.txt | stacy -j 4 -x 4 -i -
+
+  Inspect and selectively download files from a .torrent or Magnet URI:
+    stacy -S path/to/multi.torrent
+    stacy --select-file=1-3 --index-out=\"2=isos/custom.iso\" path/to/multi.torrent
+
+  Hybrid HTTP mirror + BitTorrent swarm:
+    stacy -T path/to/file.torrent \"https://mirror.example.com/file.iso\"
+
+  SFTP transfer with explicit SSH private key (verifies ~/.ssh/known_hosts by default):
+    stacy -s 4 --ssh-key=~/.ssh/id_ed25519 \"sftp://deploy@files.example.com/app.tar.gz\"
+
+  Start aria2-compatible JSON-RPC 2.0 HTTP + WebSocket daemon:
+    stacy --enable-rpc --rpc-listen-port=6800 --rpc-secret=mysecret --rpc-allow-origin-all
+
+Configuration:
+  Defaults are read from $XDG_CONFIG_HOME/stacy/stacy.toml or ~/.config/stacy/stacy.toml
+  unless --conf-path or --no-conf is passed. CLI flags override stacy.toml values.
+  In RPC daemon mode on Unix, sending SIGHUP reloads stacy.toml dynamically.
+
+Exit Codes:
+  0  All transfers completed (or utility command succeeded)
+  1  One or more transfers failed or a runtime error occurred
+  2  Invalid CLI usage or no targets specified";
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "stacy",
-    version,
-    about = "Fast, memory-safe Rust CLI & RPC download utility for HTTP(S), FTP, SFTP, BitTorrent, and Metalink"
+    version = env!("CARGO_PKG_VERSION"),
+    long_version = LONG_VERSION,
+    styles = cli_styles(),
+    max_term_width = 104,
+    override_usage = "stacy [OPTIONS] [TARGET]...",
+    about = "Fast, memory-safe multi-protocol CLI downloader & JSON-RPC 2.0 daemon",
+    long_about = LONG_ABOUT,
+    after_help = AFTER_HELP,
+    after_long_help = AFTER_LONG_HELP,
 )]
 struct Cli {
-    /// Target URIs, local .torrent files, .metalink/.meta4 files, or magnet: URIs
-    #[arg(value_name = "TARGET")]
+    /// Target URLs (http/https/ftp/ftps/sftp), magnet: URIs, or local .torrent/.metalink/.meta4 files
+    #[arg(
+        value_name = "TARGET",
+        long_help = "One or more download targets: HTTP(S), FTP(S), or SFTP URLs; magnet: URIs; local .torrent, .metalink, or .meta4 files; or tab-separated mirror URLs."
+    )]
     targets: Vec<String>,
 
-    /// Directory to store downloaded files
-    #[arg(short = 'd', long = "dir")]
+    /// Output directory for downloaded files [default: current directory]
+    #[arg(short = 'd', long = "dir", value_name = "PATH", help_heading = "Download & Transfer")]
     dir: Option<PathBuf>,
 
     /// Output file name for single-file downloads
-    #[arg(short = 'o', long = "out")]
+    #[arg(short = 'o', long = "out", value_name = "FILENAME", help_heading = "Download & Transfer")]
     out: Option<String>,
 
-    /// Split a download into N segments
-    #[arg(short = 's', long = "split")]
+    /// Split a transfer into N concurrent segments [default: 4]
+    #[arg(short = 's', long = "split", value_name = "N", help_heading = "Download & Transfer")]
     split: Option<usize>,
 
-    /// Max connections per server
-    #[arg(short = 'x', long = "max-connection-per-server")]
+    /// Maximum concurrent connections per server [default: 4]
+    #[arg(
+        short = 'x',
+        long = "max-connection-per-server",
+        value_name = "N",
+        help_heading = "Download & Transfer"
+    )]
     max_conn: Option<usize>,
 
-    /// Minimum size (e.g., 1M) before splitting
-    #[arg(short = 'k', long = "min-split-size")]
+    /// Minimum size before splitting into segments, e.g. 512K, 1M [default: 1M]
+    #[arg(
+        short = 'k',
+        long = "min-split-size",
+        value_name = "SIZE",
+        help_heading = "Download & Transfer"
+    )]
     min_split_size: Option<String>,
 
-    /// Max concurrent downloads
-    #[arg(short = 'j', long = "max-concurrent-downloads")]
+    /// Maximum parallel queued download jobs [default: 5]
+    #[arg(
+        short = 'j',
+        long = "max-concurrent-downloads",
+        value_name = "N",
+        help_heading = "Download & Transfer"
+    )]
     max_concurrent: Option<usize>,
 
-    /// Read targets from file (use '-' for stdin)
-    #[arg(short = 'i', long = "input-file")]
+    /// Read targets from file ('-' for stdin)
+    #[arg(
+        short = 'i',
+        long = "input-file",
+        value_name = "FILE",
+        help_heading = "Download & Transfer",
+        long_help = "Read download targets from FILE (use '-' for stdin). Blank lines and '#' comments are ignored; tab-separated URLs on a single line are treated as mirrors for one job."
+    )]
     input_file: Option<String>,
 
-    /// Max download speed per job (e.g., 500K, 2M, 0=unlimited)
-    #[arg(long = "max-download-limit")]
+    /// Max download speed per job, e.g. 500K, 2M, 0=unlimited [default: 0]
+    #[arg(long = "max-download-limit", value_name = "RATE", help_heading = "Download & Transfer")]
     max_download_limit: Option<String>,
 
-    /// Max upload speed per job (e.g., 100K, 0=unlimited)
-    #[arg(long = "max-upload-limit")]
+    /// Max upload speed per job, e.g. 100K, 0=unlimited [default: 0]
+    #[arg(long = "max-upload-limit", value_name = "RATE", help_heading = "Download & Transfer")]
     max_upload_limit: Option<String>,
 
-    /// Overwrite existing files instead of failing
-    #[arg(long = "allow-overwrite")]
-    allow_overwrite: bool,
-
-    /// Disable automatic resume from .stacy state files
-    #[arg(long = "no-continue")]
-    no_continue: bool,
-
-    /// Resume download (enabled by default)
-    #[arg(short = 'c', long = "continue")]
+    /// Resume partial downloads from .stacy state files [default: enabled]
+    #[arg(
+        short = 'c',
+        long = "continue",
+        help_heading = "Storage, Resume & Verification"
+    )]
     _continue_flag: bool,
 
-    /// Disable TLS certificate verification (use with caution)
-    #[arg(long = "insecure")]
-    insecure: bool,
+    /// Disable automatic resume from .stacy state files
+    #[arg(long = "no-continue", help_heading = "Storage, Resume & Verification")]
+    no_continue: bool,
 
-    /// Custom CA certificate PEM file
-    #[arg(long = "ca-certificate")]
-    ca_certificate: Option<PathBuf>,
+    /// Overwrite existing destination files instead of failing
+    #[arg(long = "allow-overwrite", help_heading = "Storage, Resume & Verification")]
+    allow_overwrite: bool,
 
-    /// Client TLS certificate/key PEM file for HTTPS mutual auth
-    #[arg(long = "certificate")]
-    client_cert: Option<PathBuf>,
+    /// Verify completed file digest (sha-512, sha-256, sha-1, md5)
+    #[arg(
+        long = "checksum",
+        value_name = "ALGO=HEX",
+        help_heading = "Storage, Resume & Verification",
+        long_help = "Verify the downloaded file against an expected digest. Accepts '<algo>=<hex>' or '<algo>:<hex>' with algorithms sha-512, sha-256, sha-1, or md5."
+    )]
+    checksum: Option<String>,
 
-    /// Extra HTTP header (repeatable, e.g., "Authorization: Bearer ...")
-    #[arg(short = 'H', long = "header")]
+    /// Disk space preallocation strategy [default: trunc]
+    #[arg(
+        long = "file-allocation",
+        value_enum,
+        value_name = "MODE",
+        help_heading = "Storage, Resume & Verification",
+        long_help = "Choose how output files are allocated on disk: 'none' (grow on write), 'trunc' (set file length upfront), or 'prealloc' (OS fallocate/F_PREALLOCATE)."
+    )]
+    allocation: Option<AllocArg>,
+
+    /// In-memory write-coalescing cache size, e.g. 4M, 16M, 0=disabled [default: 0]
+    #[arg(
+        long = "disk-cache",
+        value_name = "SIZE",
+        help_heading = "Storage, Resume & Verification"
+    )]
+    disk_cache: Option<String>,
+
+    /// Extra HTTP header, repeatable (e.g. "Authorization: Bearer ...")
+    #[arg(short = 'H', long = "header", value_name = "HEADER", help_heading = "HTTP(S), Proxy & Auth")]
     headers: Vec<String>,
 
-    /// Custom HTTP User-Agent
-    #[arg(short = 'U', long = "user-agent")]
+    /// Custom HTTP User-Agent string [default: stacy/<version>]
+    #[arg(short = 'U', long = "user-agent", value_name = "STRING", help_heading = "HTTP(S), Proxy & Auth")]
     user_agent: Option<String>,
 
-    /// Proxy URL for all protocols (http://, socks5://)
-    #[arg(long = "all-proxy")]
+    /// Proxy URL for transfers (http://... or socks5://...)
+    #[arg(long = "all-proxy", value_name = "URL", help_heading = "HTTP(S), Proxy & Auth")]
     proxy: Option<String>,
 
-    /// Netscape/Mozilla cookies file
-    #[arg(long = "load-cookies")]
+    /// Disable TLS certificate verification (use with caution)
+    #[arg(long = "insecure", help_heading = "HTTP(S), Proxy & Auth")]
+    insecure: bool,
+
+    /// Custom CA certificate bundle (PEM)
+    #[arg(long = "ca-certificate", value_name = "PATH", help_heading = "HTTP(S), Proxy & Auth")]
+    ca_certificate: Option<PathBuf>,
+
+    /// Client TLS certificate/key PEM file for mutual TLS
+    #[arg(long = "certificate", value_name = "PATH", help_heading = "HTTP(S), Proxy & Auth")]
+    client_cert: Option<PathBuf>,
+
+    /// Load HTTP cookies from Netscape/Mozilla cookies.txt
+    #[arg(long = "load-cookies", value_name = "PATH", help_heading = "HTTP(S), Proxy & Auth")]
     load_cookies: Option<PathBuf>,
 
-    /// Save HTTP Set-Cookie values to Netscape cookies file
-    #[arg(long = "save-cookies")]
+    /// Save HTTP Set-Cookie headers to Netscape cookies.txt
+    #[arg(long = "save-cookies", value_name = "PATH", help_heading = "HTTP(S), Proxy & Auth")]
     save_cookies: Option<PathBuf>,
 
     /// Disable ~/.netrc credential lookup
-    #[arg(short = 'n', long = "no-netrc")]
+    #[arg(short = 'n', long = "no-netrc", help_heading = "HTTP(S), Proxy & Auth")]
     no_netrc: bool,
 
-    /// Custom .netrc file path
-    #[arg(long = "netrc-path")]
+    /// Custom .netrc credentials file path
+    #[arg(long = "netrc-path", value_name = "PATH", help_heading = "HTTP(S), Proxy & Auth")]
     netrc_path: Option<PathBuf>,
 
-    /// Expected file checksum (e.g., sha-256=<hex>)
-    #[arg(long = "checksum")]
-    checksum: Option<String>,
-
-    /// Disk allocation strategy
-    #[arg(long = "file-allocation", value_enum)]
-    allocation: Option<AllocArg>,
-
-    /// In-memory write coalescing cache size (e.g., 16M, 0=disabled)
-    #[arg(long = "disk-cache")]
-    disk_cache: Option<String>,
-
-    /// Use FTP active mode instead of passive PASV/EPSV
-    #[arg(long = "ftp-active")]
+    /// Use FTP active mode (PORT/EPRT) instead of passive PASV/EPSV
+    #[arg(long = "ftp-active", help_heading = "FTP / FTPS & SFTP")]
     ftp_active: bool,
 
     /// Connect using implicit FTPS TLS before FTP banner
-    #[arg(long = "ftps-implicit")]
+    #[arg(long = "ftps-implicit", help_heading = "FTP / FTPS & SFTP")]
     ftps_implicit: bool,
 
-    /// SSH private key path for SFTP
-    #[arg(long = "ssh-key")]
+    /// SSH private key path for SFTP authentication
+    #[arg(long = "ssh-key", value_name = "PATH", help_heading = "FTP / FTPS & SFTP")]
     ssh_key: Option<PathBuf>,
 
-    /// Disable strict ~/.ssh/known_hosts checking for SFTP
-    #[arg(long = "no-ssh-strict-host-key")]
+    /// Disable strict ~/.ssh/known_hosts host key verification for SFTP
+    #[arg(long = "no-ssh-strict-host-key", help_heading = "FTP / FTPS & SFTP")]
     no_ssh_strict_host_key: bool,
 
-    /// List files inside a .torrent or .metalink and exit
-    #[arg(short = 'S', long = "show-files")]
+    /// List files inside a .torrent or .metalink/.meta4 and exit
+    #[arg(short = 'S', long = "show-files", help_heading = "BitTorrent")]
     show_files: bool,
 
-    /// Select specific file indices from multi-file torrent (e.g., 1-4,8)
-    #[arg(long = "select-file")]
+    /// Select specific file indices from a multi-file torrent (e.g. 1-4,8)
+    #[arg(
+        long = "select-file",
+        value_name = "INDICES",
+        help_heading = "BitTorrent",
+        long_help = "Download only selected file indices from a multi-file torrent (comma-separated indices or inclusive ranges, e.g. '1-4,8'). Inspect indices first with -S/--show-files."
+    )]
     select_file: Option<String>,
 
-    /// Override output relative path for torrent file index (e.g., 1=iso/disk.iso)
-    #[arg(long = "index-out")]
+    /// Remap output relative path for torrent file index (e.g. 2=isos/custom.iso)
+    #[arg(
+        long = "index-out",
+        value_name = "IDX=PATH",
+        help_heading = "BitTorrent",
+        long_help = "Override the relative output path for a file inside a multi-file torrent using '<INDEX>=<PATH>'. Repeatable."
+    )]
     index_out: Vec<String>,
 
-    /// Local .torrent file for hybrid HTTP/FTP + BitTorrent downloading
-    #[arg(short = 'T', long = "torrent-file")]
+    /// Local .torrent file for hybrid HTTP/FTP + BitTorrent swarming
+    #[arg(short = 'T', long = "torrent-file", value_name = "PATH", help_heading = "BitTorrent")]
     torrent_file: Option<PathBuf>,
 
-    /// How to handle remote .torrent URLs
-    #[arg(long = "follow-torrent", value_enum)]
+    /// How to handle remote .torrent URLs [default: true]
+    #[arg(
+        long = "follow-torrent",
+        value_enum,
+        value_name = "MODE",
+        help_heading = "BitTorrent",
+        long_help = "Control behavior when a downloaded URL is a .torrent file: 'true' (save and start BitTorrent), 'mem' (parse in memory without saving .torrent), or 'false' (download file only)."
+    )]
     follow_torrent: Option<FollowTorrentArg>,
 
-    /// BitTorrent TCP listen port
-    #[arg(long = "bt-listen-port")]
+    /// BitTorrent TCP peer listen port [default: 6881]
+    #[arg(long = "bt-listen-port", value_name = "PORT", help_heading = "BitTorrent")]
     bt_listen_port: Option<u16>,
 
-    /// Maximum peers per torrent
-    #[arg(long = "bt-max-peers")]
+    /// Maximum peers per torrent [default: 55]
+    #[arg(long = "bt-max-peers", value_name = "N", help_heading = "BitTorrent")]
     bt_max_peers: Option<usize>,
 
-    /// Disable Mainline DHT
-    #[arg(long = "disable-dht")]
-    disable_dht: bool,
-
-    /// Disable BitTorrent Local Peer Discovery (LPD)
-    #[arg(long = "disable-lpd")]
-    disable_lpd: bool,
-
-    /// BitTorrent Message Stream Encryption policy
-    #[arg(long = "bt-encryption", value_enum)]
+    /// BitTorrent Message Stream Encryption policy [default: auto]
+    #[arg(long = "bt-encryption", value_enum, value_name = "MODE", help_heading = "BitTorrent")]
     bt_encryption: Option<BtEncArg>,
 
-    /// DHT UDP listen port
-    #[arg(long = "dht-listen-port")]
+    /// Mainline DHT UDP listen port [default: 6881]
+    #[arg(long = "dht-listen-port", value_name = "PORT", help_heading = "BitTorrent")]
     dht_listen_port: Option<u16>,
 
-    /// Seconds to seed after completion (default: 0)
-    #[arg(long = "seed-time")]
+    /// Disable Mainline DHT (BEP-5/32)
+    #[arg(long = "disable-dht", help_heading = "BitTorrent")]
+    disable_dht: bool,
+
+    /// Disable Local Peer Discovery (LPD)
+    #[arg(long = "disable-lpd", help_heading = "BitTorrent")]
+    disable_lpd: bool,
+
+    /// Seconds to seed after completion [default: 0]
+    #[arg(long = "seed-time", value_name = "SECS", help_heading = "BitTorrent")]
     seed_time: Option<u64>,
 
     /// Share ratio to reach before stopping seeding
-    #[arg(long = "seed-ratio")]
+    #[arg(long = "seed-ratio", value_name = "RATIO", help_heading = "BitTorrent")]
     seed_ratio: Option<f64>,
 
     /// Seed existing files without verifying piece hashes first
-    #[arg(long = "bt-seed-unverified")]
+    #[arg(long = "bt-seed-unverified", help_heading = "BitTorrent")]
     bt_seed_unverified: bool,
 
-    /// Preferred Metalink mirror country/location codes
-    #[arg(long = "metalink-location")]
+    /// Preferred Metalink mirror country/location codes (comma-separated or repeatable, e.g. us,de)
+    #[arg(
+        long = "metalink-location",
+        value_name = "CC",
+        value_delimiter = ',',
+        help_heading = "Metalink"
+    )]
     metalink_location: Vec<String>,
 
-    /// Preferred Metalink protocol (https, http, ftp, sftp)
-    #[arg(long = "metalink-preferred-protocol")]
+    /// Preferred Metalink mirror protocol (https, http, ftp, sftp)
+    #[arg(long = "metalink-preferred-protocol", value_name = "PROTO", help_heading = "Metalink")]
     metalink_preferred_protocol: Option<String>,
 
-    /// Preferred Metalink OS tag
-    #[arg(long = "metalink-os")]
+    /// Preferred Metalink OS tag for mirror ranking
+    #[arg(long = "metalink-os", value_name = "OS", help_heading = "Metalink")]
     metalink_os: Option<String>,
 
-    /// Preferred Metalink language tag
-    #[arg(long = "metalink-language")]
+    /// Preferred Metalink language tag for mirror ranking
+    #[arg(long = "metalink-language", value_name = "LANG", help_heading = "Metalink")]
     metalink_language: Option<String>,
 
-    /// Start JSON-RPC 2.0 HTTP/WebSocket daemon
-    #[arg(long = "enable-rpc")]
+    /// Start aria2-compatible JSON-RPC 2.0 HTTP & WebSocket daemon
+    #[arg(long = "enable-rpc", help_heading = "JSON-RPC 2.0 Daemon")]
     enable_rpc: bool,
 
-    /// Bind RPC server to 0.0.0.0 instead of 127.0.0.1
-    #[arg(long = "rpc-listen-all")]
-    rpc_listen_all: bool,
-
     /// JSON-RPC listen port
-    #[arg(long = "rpc-listen-port", default_value_t = 6800)]
+    #[arg(
+        long = "rpc-listen-port",
+        value_name = "PORT",
+        default_value_t = 6800,
+        help_heading = "JSON-RPC 2.0 Daemon"
+    )]
     rpc_listen_port: u16,
 
-    /// JSON-RPC bearer / token secret
-    #[arg(long = "rpc-secret")]
+    /// Bind RPC server to 0.0.0.0 instead of 127.0.0.1
+    #[arg(long = "rpc-listen-all", help_heading = "JSON-RPC 2.0 Daemon")]
+    rpc_listen_all: bool,
+
+    /// Bearer / token secret required for RPC requests
+    #[arg(long = "rpc-secret", value_name = "TOKEN", help_heading = "JSON-RPC 2.0 Daemon")]
     rpc_secret: Option<String>,
 
     /// Add Access-Control-Allow-Origin: * CORS headers to RPC responses (for AriaNg/WebUIs)
-    #[arg(long = "rpc-allow-origin-all")]
+    #[arg(long = "rpc-allow-origin-all", help_heading = "JSON-RPC 2.0 Daemon")]
     rpc_allow_origin_all: bool,
 
     /// Path to stacy.toml configuration file
-    #[arg(long = "conf-path")]
+    #[arg(long = "conf-path", value_name = "PATH", help_heading = "Config, Output & Utilities")]
     conf_path: Option<PathBuf>,
 
-    /// Skip loading stacy.toml
-    #[arg(long = "no-conf")]
+    /// Skip loading stacy.toml configuration file
+    #[arg(long = "no-conf", help_heading = "Config, Output & Utilities")]
     no_conf: bool,
 
-    /// Emit JSON summary output
-    #[arg(long = "json")]
+    /// Emit machine-readable JSON summary to stdout
+    #[arg(long = "json", help_heading = "Config, Output & Utilities")]
     json_output: bool,
 
-    /// Quiet mode (suppress progress bars)
-    #[arg(short = 'q', long = "quiet")]
+    /// Quiet mode (suppress progress bars and completion summaries)
+    #[arg(short = 'q', long = "quiet", help_heading = "Config, Output & Utilities")]
     quiet: bool,
 
-    /// Generate shell completions script and exit
-    #[arg(long = "generate-completions", value_enum)]
+    /// Print categorized command & usage examples and exit (alias: -commands)
+    #[arg(long = "commands", help_heading = "Config, Output & Utilities")]
+    commands: bool,
+
+    /// Print shell completion script and exit
+    #[arg(
+        long = "generate-completions",
+        value_enum,
+        value_name = "SHELL",
+        help_heading = "Config, Output & Utilities"
+    )]
     generate_completions: Option<CompletionShell>,
 
-    /// Generate troff man page (stacy.1) and exit
-    #[arg(long = "generate-man")]
+    /// Print troff man page (stacy.1) and exit
+    #[arg(long = "generate-man", help_heading = "Config, Output & Utilities")]
     generate_man: bool,
 }
 
@@ -331,7 +481,7 @@ async fn main() {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     let code = match run(cli).await {
         Ok(c) => c,
         Err(e) => {
@@ -343,6 +493,10 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> stacy_core::Result<i32> {
+    if cli.commands {
+        print!("{}", render_commands());
+        return Ok(0);
+    }
     if let Some(shell) = cli.generate_completions {
         print!("{}", render_completions(shell));
         return Ok(0);
@@ -359,7 +513,10 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     let cfg_path = if cli.no_conf {
         None
     } else {
-        cli.conf_path.clone().or_else(default_config_path)
+        cli.conf_path
+            .as_deref()
+            .map(expand_tilde)
+            .or_else(default_config_path)
     };
 
     if let Some(ref cp) = cfg_path {
@@ -397,7 +554,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     }
 
     let hybrid_torrent = if let Some(ref tf) = cli.torrent_file {
-        let bytes = std::fs::read(tf)?;
+        let bytes = std::fs::read(expand_tilde(tf))?;
         Some(TorrentMeta::from_bytes(&bytes)?)
     } else {
         None
@@ -621,9 +778,41 @@ fn read_input_targets(source: &str) -> stacy_core::Result<Vec<String>> {
     Ok(lines)
 }
 
+fn normalize_cli_args<I, S>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    args.into_iter()
+        .map(|arg| {
+            let os: std::ffi::OsString = arg.into();
+            if os == "-commands" {
+                std::ffi::OsString::from("--commands")
+            } else {
+                os
+            }
+        })
+        .collect()
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if s == "~" {
+        return stacy_core::home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(home) = stacy_core::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
 fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stacy_core::Result<()> {
     if let Some(ref d) = cli.dir {
-        opts.dir = d.clone();
+        opts.dir = expand_tilde(d);
     }
     if let Some(ref o) = cli.out {
         opts.out = Some(o.clone());
@@ -662,10 +851,10 @@ fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stacy_core::Res
         opts.check_certificate = false;
     }
     if let Some(ref ca) = cli.ca_certificate {
-        opts.ca_certificate = Some(ca.clone());
+        opts.ca_certificate = Some(expand_tilde(ca));
     }
     if let Some(ref cert) = cli.client_cert {
-        opts.client_cert = Some(cert.clone());
+        opts.client_cert = Some(expand_tilde(cert));
     }
     if !cli.headers.is_empty() {
         opts.headers.extend(cli.headers.clone());
@@ -677,16 +866,16 @@ fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stacy_core::Res
         opts.proxy = Some(p.clone());
     }
     if let Some(ref c) = cli.load_cookies {
-        opts.load_cookies = Some(c.clone());
+        opts.load_cookies = Some(expand_tilde(c));
     }
     if let Some(ref sc) = cli.save_cookies {
-        opts.save_cookies = Some(sc.clone());
+        opts.save_cookies = Some(expand_tilde(sc));
     }
     if cli.no_netrc {
         opts.use_netrc = false;
     }
     if let Some(ref np) = cli.netrc_path {
-        opts.netrc_path = Some(np.clone());
+        opts.netrc_path = Some(expand_tilde(np));
     }
     if let Some(ref cs) = cli.checksum {
         opts.checksum = Some(Checksum::parse(cs)?);
@@ -706,7 +895,7 @@ fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stacy_core::Res
         opts.ftps_implicit = true;
     }
     if let Some(ref k) = cli.ssh_key {
-        opts.ssh_key = Some(k.clone());
+        opts.ssh_key = Some(expand_tilde(k));
     }
     if cli.no_ssh_strict_host_key {
         opts.ssh_strict_host_key = false;
@@ -846,6 +1035,73 @@ fn install_sighup_reload(
     let _ = (cfg_path, shared_opts, cli);
 }
 
+fn render_commands() -> &'static str {
+    "\
+stacy Commands & Usage Examples
+===============================
+
+HTTP(S), Checksums & Resume:
+  # Segmented 8-connection download with automatic resume (.stacy state file)
+  stacy -x 8 -s 8 -c \"https://example.com/archive.tar.zst\"
+
+  # Download to a custom directory/filename with SHA-256 verification and 4 MiB write cache
+  stacy -d ~/Downloads -o distro.iso --disk-cache=4M \\
+    --checksum=\"sha-256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\" \\
+    \"https://example.com/distro.iso\"
+
+  # Machine-readable JSON summary output (ideal for CI/CD)
+  stacy --json -q \"https://example.com/artifact.tar.gz\"
+
+Batch Downloads & Mirrors:
+  # Read targets from a file (one URL per line, or tab-separated mirror URLs on the same line)
+  stacy -j 4 -x 4 -i urls.txt
+
+  # Or pipe targets via stdin
+  cat urls.txt | stacy -i -
+
+BitTorrent & Magnet URIs:
+  # Download a .torrent file or Magnet URI and stop seeding immediately on completion
+  stacy --seed-time=0 path/to/file.torrent
+  stacy --seed-time=0 \"magnet:?xt=urn:btih:248D0A1CD08284299DE78D5C1ED359BB46717D8C&dn=aria2\"
+
+  # Inspect files inside a .torrent or .meta4 before downloading
+  stacy -S path/to/multi.torrent
+
+  # Download only file indices 1-3 and remap index 2's output path
+  stacy --select-file=1-3 --index-out=\"2=isos/custom.iso\" path/to/multi.torrent
+
+  # Hybrid HTTP mirror + BitTorrent swarm
+  stacy -T path/to/file.torrent \"https://mirror.example.com/file.iso\"
+
+FTP / FTPS, SFTP & Metalink:
+  # FTP / FTPS (uses ~/.netrc automatically if credentials are omitted from the URI)
+  stacy \"ftp://user:pass@ftp.example.com/pub/release.tar.gz\"
+  stacy \"ftps://ftp.example.com/pub/release.tar.gz\"
+
+  # SFTP with SSH key or ssh-agent (strict ~/.ssh/known_hosts enabled by default)
+  stacy -s 4 --ssh-key=~/.ssh/id_ed25519 \"sftp://deploy@files.example.com/releases/app.tar.gz\"
+
+  # Metalink with preferred country and protocol
+  stacy --metalink-location=us,de --metalink-preferred-protocol=https release.meta4
+
+JSON-RPC 2.0 Daemon:
+  # Start HTTP + WebSocket JSON-RPC server (aria2.* & stacy.* compatible)
+  stacy --enable-rpc --rpc-listen-port=6800 --rpc-secret=mysecret --rpc-allow-origin-all
+
+Shell Completions & Man Page:
+  # Generate shell completions (bash, zsh, fish)
+  stacy --generate-completions zsh > _stacy
+
+  # Generate troff man page
+  stacy --generate-man > stacy.1
+
+More:
+  stacy -h         Categorized CLI flags & quick summary
+  stacy --help     Full flag documentation & exit codes
+  stacy --version  Build, protocol, security & daemon capabilities
+"
+}
+
 fn render_completions(shell: CompletionShell) -> String {
     let cmd = Cli::command();
     let mut flags = Vec::new();
@@ -918,4 +1174,208 @@ fn render_man_page() -> String {
         out.push_str(&format!(".TP\n.B {}\n{}\n", names.join(", "), help));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_cli_definition() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn short_help_is_grouped_and_includes_examples() {
+        let mut cmd = Cli::command();
+        let short_help = cmd.render_help().to_string();
+        for heading in [
+            "Download & Transfer:",
+            "Storage, Resume & Verification:",
+            "HTTP(S), Proxy & Auth:",
+            "FTP / FTPS & SFTP:",
+            "BitTorrent:",
+            "Metalink:",
+            "JSON-RPC 2.0 Daemon:",
+            "Config, Output & Utilities:",
+            "Examples:",
+            "Configuration:",
+        ] {
+            assert!(
+                short_help.contains(heading),
+                "short help missing heading '{heading}'"
+            );
+        }
+    }
+
+    #[test]
+    fn long_help_includes_extended_sections() {
+        let mut cmd = Cli::command();
+        let long_help = cmd.render_long_help().to_string();
+        assert!(long_help.contains("Exit Codes:"));
+        assert!(long_help.contains("SIGHUP"));
+        assert!(long_help.contains("--select-file"));
+    }
+
+    #[test]
+    fn version_and_long_version_output() {
+        let cmd = Cli::command();
+        let short_ver = cmd.render_version();
+        assert_eq!(short_ver.trim(), format!("stacy {}", env!("CARGO_PKG_VERSION")));
+
+        let long_ver = cmd.render_long_version();
+        assert!(long_ver.starts_with(&format!("stacy {}", env!("CARGO_PKG_VERSION"))));
+        for needle in ["compiler:", "protocols:", "security:", "checksums:", "daemon:", "license:"]
+        {
+            assert!(
+                long_ver.contains(needle),
+                "long version missing field '{needle}':\n{long_ver}"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_flag_and_alias_work() {
+        let cli_single = Cli::try_parse_from(normalize_cli_args(["stacy", "-commands"])).unwrap();
+        assert!(cli_single.commands);
+
+        let cli_double = Cli::try_parse_from(normalize_cli_args(["stacy", "--commands"])).unwrap();
+        assert!(cli_double.commands);
+
+        let out = render_commands();
+        for section in [
+            "HTTP(S), Checksums & Resume:",
+            "Batch Downloads & Mirrors:",
+            "BitTorrent & Magnet URIs:",
+            "FTP / FTPS, SFTP & Metalink:",
+            "JSON-RPC 2.0 Daemon:",
+            "Shell Completions & Man Page:",
+        ] {
+            assert!(out.contains(section), "commands output missing '{section}'");
+        }
+    }
+
+    #[test]
+    fn readme_usage_examples_parse_and_override_correctly() {
+        // Segmented HTTP + resume
+        let c1 = Cli::try_parse_from([
+            "stacy",
+            "-x",
+            "8",
+            "-s",
+            "8",
+            "-c",
+            "https://example.com/archive.tar.zst",
+        ])
+        .unwrap();
+        let mut o1 = TransferOptions::default();
+        apply_cli_overrides(&mut o1, &c1).unwrap();
+        assert_eq!(o1.max_connection_per_server, 8);
+        assert_eq!(o1.split, 8);
+        assert!(o1.auto_continue);
+
+        // Dir, out, disk-cache, checksum
+        let c2 = Cli::try_parse_from([
+            "stacy",
+            "-d",
+            "~/Downloads",
+            "-o",
+            "distro.iso",
+            "--disk-cache=4M",
+            "--checksum=sha-256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "https://example.com/distro.iso",
+        ])
+        .unwrap();
+        let mut o2 = TransferOptions::default();
+        apply_cli_overrides(&mut o2, &c2).unwrap();
+        assert_eq!(o2.out.as_deref(), Some("distro.iso"));
+        assert_eq!(o2.disk_cache_bytes, 4 * 1024 * 1024);
+        assert!(o2.checksum.is_some());
+        if let Some(home) = stacy_core::home_dir() {
+            assert_eq!(o2.dir, home.join("Downloads"));
+        }
+
+        // JSON + quiet
+        let c3 = Cli::try_parse_from(["stacy", "--json", "-q", "https://example.com/artifact.tar.gz"])
+            .unwrap();
+        assert!(c3.json_output && c3.quiet);
+
+        // Batch file & stdin
+        let c4 = Cli::try_parse_from(["stacy", "-j", "4", "-x", "4", "-i", "urls.txt"]).unwrap();
+        assert_eq!(c4.max_concurrent, Some(4));
+        assert_eq!(c4.input_file.as_deref(), Some("urls.txt"));
+        let c5 = Cli::try_parse_from(["stacy", "-i", "-"]).unwrap();
+        assert_eq!(c5.input_file.as_deref(), Some("-"));
+
+        // BitTorrent & Magnet
+        let c6 = Cli::try_parse_from([
+            "stacy",
+            "--seed-time=0",
+            "magnet:?xt=urn:btih:248D0A1CD08284299DE78D5C1ED359BB46717D8C&dn=aria2",
+        ])
+        .unwrap();
+        assert_eq!(c6.seed_time, Some(0));
+        assert!(matches!(classify_target(&c6.targets[0]), JobSpec::Magnet { .. }));
+
+        let c7 = Cli::try_parse_from(["stacy", "-S", "path/to/multi.torrent"]).unwrap();
+        assert!(c7.show_files);
+
+        let c8 = Cli::try_parse_from([
+            "stacy",
+            "--select-file=1-3",
+            "--index-out=2=isos/custom.iso",
+            "path/to/multi.torrent",
+        ])
+        .unwrap();
+        let mut o8 = TransferOptions::default();
+        apply_cli_overrides(&mut o8, &c8).unwrap();
+        assert_eq!(o8.select_files, vec![1, 2, 3]);
+        assert_eq!(o8.index_out.get(&2).map(String::as_str), Some("isos/custom.iso"));
+
+        let c9 = Cli::try_parse_from([
+            "stacy",
+            "-T",
+            "path/to/file.torrent",
+            "https://mirror.example.com/file.iso",
+        ])
+        .unwrap();
+        assert_eq!(c9.torrent_file.as_deref(), Some(Path::new("path/to/file.torrent")));
+
+        // FTP / FTPS / SFTP
+        let c10 = Cli::try_parse_from([
+            "stacy",
+            "-s",
+            "4",
+            "--ssh-key=~/.ssh/id_ed25519",
+            "sftp://deploy@files.example.com/releases/app.tar.gz",
+        ])
+        .unwrap();
+        let mut o10 = TransferOptions::default();
+        apply_cli_overrides(&mut o10, &c10).unwrap();
+        if let Some(home) = stacy_core::home_dir() {
+            assert_eq!(o10.ssh_key, Some(home.join(".ssh/id_ed25519")));
+        }
+
+        // Metalink comma-delimited locations & preferred protocol
+        let c11 = Cli::try_parse_from([
+            "stacy",
+            "--metalink-location=us,de",
+            "--metalink-preferred-protocol=https",
+            "release.meta4",
+        ])
+        .unwrap();
+        let mut o11 = TransferOptions::default();
+        apply_cli_overrides(&mut o11, &c11).unwrap();
+        assert_eq!(o11.metalink_location, vec!["us", "de"]);
+        assert_eq!(o11.metalink_preferred_protocol.as_deref(), Some("https"));
+
+        // Completions & man page
+        let c12 = Cli::try_parse_from(["stacy", "--generate-completions", "zsh"]).unwrap();
+        assert!(matches!(c12.generate_completions, Some(CompletionShell::Zsh)));
+        assert!(!render_completions(CompletionShell::Zsh).is_empty());
+
+        let c13 = Cli::try_parse_from(["stacy", "--generate-man"]).unwrap();
+        assert!(c13.generate_man);
+        assert!(render_man_page().contains(".TH STACY 1"));
+    }
 }
