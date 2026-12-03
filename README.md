@@ -36,7 +36,7 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/IsmeetXD/Stacy/main/install.sh)"
 ```
 
-This downloads the matching release archive from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases), verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `stacy` into `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`.
+This downloads the matching release archive from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases) (automatically selecting `apple-darwin`, `unknown-linux-gnu` for glibc 2.35+, or static `unknown-linux-musl` for Alpine / older Linux distros), verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `stacy` into `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`. Set `STACY_LIBC=musl` to force the static Linux binary.
 
 *(Windows users can download `stacy-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).)*
 

@@ -7,9 +7,30 @@ VERSION="${STACY_VERSION:-latest}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
+detect_linux_libc() {
+  if [ -n "${STACY_LIBC:-}" ]; then
+    echo "$STACY_LIBC"
+    return
+  fi
+  if ls /lib/ld-musl-*.so* >/dev/null 2>&1 || ( (ldd --version 2>&1 || true) | grep -qi musl ); then
+    echo "musl"
+    return
+  fi
+  glibc_ver="$( (ldd --version 2>&1 || true) | head -n1 | grep -oE '[0-9]+\.[0-9]+' | tail -n1 || true )"
+  if [ -n "$glibc_ver" ]; then
+    major="${glibc_ver%%.*}"
+    minor="${glibc_ver#*.}"
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 35 ]; }; then
+      echo "musl"
+      return
+    fi
+  fi
+  echo "gnu"
+}
+
 case "$OS" in
   Darwin) os_part="apple-darwin" ;;
-  Linux)  os_part="unknown-linux-gnu" ;;
+  Linux)  os_part="unknown-linux-$(detect_linux_libc)" ;;
   *)
     echo "Unsupported OS: $OS (download Windows binaries from https://github.com/${REPO}/releases)" >&2
     exit 1
