@@ -16,6 +16,17 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 
 ---
 
+## Demo
+
+### Segmented Download Progress & Summary
+![stacy segmented download demo](docs/screenshots/download-demo.png)
+
+### CLI Help (`stacy -h`) & Build Capabilities (`stacy --version`)
+![stacy version demo](docs/screenshots/version-demo.png)
+![stacy help demo](docs/screenshots/help-demo.png)
+
+---
+
 ## Protocol Support
 
 | Protocol | Capabilities |

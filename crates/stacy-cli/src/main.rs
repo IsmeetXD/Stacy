@@ -1,15 +1,15 @@
 mod config;
 mod runner;
+mod ui;
 
 use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::Instant;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{CommandFactory, Parser, ValueEnum};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use stacy_bt::TorrentMeta;
 use stacy_core::{
     AllocationMode, BtEncryptionMode, Checksum, FollowTorrentMode, JobManager, JobSpec, JobStatus,
@@ -566,6 +566,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     // Install SIGINT / SIGTERM graceful shutdown handler so active .stacy resume state is flushed.
     install_shutdown_signals(Arc::clone(&manager));
 
+    let initial_labels = targets.clone();
     if cli.torrent_file.is_some() && !targets.is_empty() {
         manager.enqueue(JobSpec::Uris { uris: targets }, options.clone());
     } else {
@@ -598,10 +599,11 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     }
 
     let show_tty_progress = !cli.quiet && !cli.json_output && std::io::stdout().is_terminal();
-    let results = if show_tty_progress {
-        wait_with_progress(&manager).await
+    let started = Instant::now();
+    let (results, elapsed) = if show_tty_progress {
+        ui::wait_with_progress(&manager, &options, &initial_labels).await
     } else {
-        manager.wait_all().await
+        (manager.wait_all().await, started.elapsed())
     };
 
     if cli.json_output {
@@ -615,14 +617,14 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     for snap in &results {
         if snap.status == JobStatus::Error {
             had_error = true;
-            if !cli.json_output {
+            if !cli.json_output && !show_tty_progress {
                 eprintln!(
                     "[{}] FAILED: {}",
                     snap.gid,
                     snap.error_message.as_deref().unwrap_or("unknown error")
                 );
             }
-        } else if snap.status == JobStatus::Complete && !cli.quiet && !cli.json_output {
+        } else if snap.status == JobStatus::Complete && !cli.quiet && !cli.json_output && !show_tty_progress {
             let files = if snap.files.is_empty() {
                 snap.gid.clone()
             } else {
@@ -632,56 +634,15 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
         }
     }
 
-    Ok(if had_error { 1 } else { 0 })
-}
-
-async fn wait_with_progress(manager: &JobManager) -> Vec<stacy_core::JobSnapshot> {
-    let mp = MultiProgress::new();
-    let mut bars: std::collections::HashMap<String, ProgressBar> = std::collections::HashMap::new();
-    let mut eta_initialized: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let style = ProgressStyle::with_template(
-        "{prefix:.cyan.bold} [{bar:28.green/dim}] {percent}% | {bytes}/{total_bytes} | {bytes_per_sec} | ETA {eta} | {msg}",
-    )
-    .unwrap()
-    .progress_chars("=>-");
-
-    loop {
-        let snapshots = manager.list_by_status(None);
-        let mut pending = false;
-
-        for snap in &snapshots {
-            if matches!(snap.status, JobStatus::Waiting | JobStatus::Active) {
-                pending = true;
-            }
-            let bar = bars.entry(snap.gid.clone()).or_insert_with(|| {
-                let pb = mp.add(ProgressBar::new(snap.total_length));
-                pb.set_style(style.clone());
-                pb.set_prefix(snap.gid[..8.min(snap.gid.len())].to_string());
-                pb
-            });
-            if snap.total_length > 0 {
-                bar.set_length(snap.total_length);
-            }
-            bar.set_position(snap.completed_length);
-            if snap.completed_length > 0 && eta_initialized.insert(snap.gid.clone()) {
-                bar.reset_eta();
-            }
-            bar.set_message(format!("{:?} {} conn", snap.status, snap.connections));
-
-            if matches!(
-                snap.status,
-                JobStatus::Complete | JobStatus::Error | JobStatus::Paused | JobStatus::Removed
-            ) && !bar.is_finished()
-            {
-                bar.finish();
-            }
-        }
-
-        if !pending {
-            return snapshots;
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+    if show_tty_progress && !results.is_empty() {
+        let color = std::env::var_os("NO_COLOR").is_none();
+        println!(
+            "\n{}",
+            ui::render_transfer_summary(&results, &options, elapsed, color)
+        );
     }
+
+    Ok(if had_error { 1 } else { 0 })
 }
 
 fn classify_target(target: &str) -> JobSpec {
