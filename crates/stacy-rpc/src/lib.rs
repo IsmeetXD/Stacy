@@ -181,17 +181,8 @@ async fn handle_http_rpc(
     axum::Json(payload): axum::Json<Value>,
 ) -> impl IntoResponse {
     let bearer_ok = check_bearer_header(&headers, state.secret.as_deref());
-    let body = match payload {
-        Value::Array(items) => {
-            let mut responses = Vec::with_capacity(items.len());
-            for item in items {
-                responses.push(dispatch_value(&state, item, bearer_ok).await);
-            }
-            axum::Json(json!(responses))
-        }
-        other => axum::Json(json!(dispatch_value(&state, other, bearer_ok).await)),
-    };
-    (cors_headers(state.allow_origin_all), body)
+    let (body_val, _) = dispatch_json_payload(&state, payload, bearer_ok).await;
+    (cors_headers(state.allow_origin_all), axum::Json(body_val))
 }
 
 async fn handle_ws_rpc(
@@ -206,10 +197,11 @@ async fn handle_ws_rpc(
 async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
     let (mut sender, mut receiver) = socket.split();
     let mut events = state.manager.subscribe_events();
+    let mut ws_authed = bearer_ok || state.secret.is_none();
 
     loop {
         tokio::select! {
-            ev = events.recv() => {
+            ev = events.recv(), if ws_authed => {
                 if let Ok(event) = ev {
                     let note = json!({
                         "jsonrpc": "2.0",
@@ -225,7 +217,13 @@ async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
                 match msg {
                     Some(Ok(Message::Text(txt))) => {
                         let resp_val = match serde_json::from_str::<Value>(&txt) {
-                            Ok(val) => json!(dispatch_value(&state, val, bearer_ok).await),
+                            Ok(val) => {
+                                let (out, authed) = dispatch_json_payload(&state, val, bearer_ok).await;
+                                if authed {
+                                    ws_authed = true;
+                                }
+                                out
+                            }
                             Err(e) => json!(JsonRpcResponse::err(Value::Null, -32700, format!("Parse error: {e}"))),
                         };
                         if sender.send(Message::Text(resp_val.to_string().into())).await.is_err() {
@@ -236,6 +234,25 @@ async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+async fn dispatch_json_payload(state: &RpcState, payload: Value, bearer_ok: bool) -> (Value, bool) {
+    match payload {
+        Value::Array(items) => {
+            let mut responses = Vec::with_capacity(items.len());
+            let mut any_authed = false;
+            for item in items {
+                let (resp, authed) = dispatch_value_tracked(state, item, bearer_ok).await;
+                any_authed |= authed;
+                responses.push(resp);
+            }
+            (json!(responses), any_authed)
+        }
+        other => {
+            let (resp, authed) = dispatch_value_tracked(state, other, bearer_ok).await;
+            (json!(resp), authed)
         }
     }
 }
@@ -251,37 +268,59 @@ fn check_bearer_header(headers: &HeaderMap, secret: Option<&str>) -> bool {
         .is_some_and(|tok| tok == expected)
 }
 
-async fn dispatch_value(state: &RpcState, raw: Value, bearer_ok: bool) -> JsonRpcResponse {
+async fn dispatch_value_tracked(
+    state: &RpcState,
+    raw: Value,
+    bearer_ok: bool,
+) -> (JsonRpcResponse, bool) {
     let req: JsonRpcRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
-        Err(e) => return JsonRpcResponse::err(Value::Null, -32600, format!("Invalid request: {e}")),
+        Err(e) => {
+            return (
+                JsonRpcResponse::err(Value::Null, -32600, format!("Invalid request: {e}")),
+                false,
+            );
+        }
     };
     let id = req.id.clone().unwrap_or(Value::Null);
     if let Some(ref ver) = req.jsonrpc
         && ver != "2.0"
     {
-        return JsonRpcResponse::err(id, -32600, "Unsupported jsonrpc version");
+        return (
+            JsonRpcResponse::err(id, -32600, "Unsupported jsonrpc version"),
+            false,
+        );
     }
 
     let mut params = match req.params {
         Some(Value::Array(arr)) => arr,
         None => Vec::new(),
-        Some(_) => return JsonRpcResponse::err(id, -32602, "params must be an array"),
+        Some(_) => return (JsonRpcResponse::err(id, -32602, "params must be an array"), false),
     };
 
     let is_aria2 = req.method.starts_with("aria2.");
 
     if req.method == "system.multicall" {
         let Some(calls) = params.first().and_then(|v| v.as_array()) else {
-            return JsonRpcResponse::err(id, -32602, "Expected calls array for system.multicall");
+            return (
+                JsonRpcResponse::err(id, -32602, "Expected calls array for system.multicall"),
+                false,
+            );
         };
         let mut results = Vec::with_capacity(calls.len());
+        let mut any_authed = false;
         for (idx, call) in calls.iter().enumerate() {
             let Some(obj) = call.as_object() else {
-                return JsonRpcResponse::err(id, -32602, "system.multicall entry must be object");
+                return (
+                    JsonRpcResponse::err(id, -32602, "system.multicall entry must be object"),
+                    any_authed,
+                );
             };
             let Some(method_name) = obj.get("methodName").and_then(|v| v.as_str()) else {
-                return JsonRpcResponse::err(id, -32602, "multicall missing methodName");
+                return (
+                    JsonRpcResponse::err(id, -32602, "multicall missing methodName"),
+                    any_authed,
+                );
             };
             let call_params = obj.get("params").cloned().unwrap_or_else(|| json!([]));
             let sub_req = json!({
@@ -290,14 +329,15 @@ async fn dispatch_value(state: &RpcState, raw: Value, bearer_ok: bool) -> JsonRp
                 "method": method_name,
                 "params": call_params
             });
-            let sub_resp = Box::pin(dispatch_value(state, sub_req, bearer_ok)).await;
+            let (sub_resp, authed) = Box::pin(dispatch_value_tracked(state, sub_req, bearer_ok)).await;
+            any_authed |= authed;
             if let Some(err) = sub_resp.error {
                 results.push(json!({"code": err.code, "message": err.message}));
             } else {
                 results.push(json!([sub_resp.result.unwrap_or(Value::Null)]));
             }
         }
-        return JsonRpcResponse::ok(id, Value::Array(results));
+        return (JsonRpcResponse::ok(id, Value::Array(results)), any_authed);
     }
 
     if let Some(ref secret) = state.secret
@@ -309,7 +349,7 @@ async fn dispatch_value(state: &RpcState, raw: Value, bearer_ok: bool) -> JsonRp
             .and_then(|v| v.as_str())
             .is_some_and(|s| s == expected_tok);
         if !valid {
-            return JsonRpcResponse::err(id, 1, "Unauthorized");
+            return (JsonRpcResponse::err(id, 1, "Unauthorized"), false);
         }
         params.remove(0);
     } else if state.secret.is_some()
@@ -321,11 +361,21 @@ async fn dispatch_value(state: &RpcState, raw: Value, bearer_ok: bool) -> JsonRp
         params.remove(0);
     }
 
-    let method = req
-        .method
+    let resp = dispatch_method(state, id, &req.method, is_aria2, params).await;
+    (resp, true)
+}
+
+async fn dispatch_method(
+    state: &RpcState,
+    id: Value,
+    raw_method: &str,
+    is_aria2: bool,
+    params: Vec<Value>,
+) -> JsonRpcResponse {
+    let method = raw_method
         .strip_prefix("stacy.")
-        .or_else(|| req.method.strip_prefix("aria2."))
-        .unwrap_or(&req.method);
+        .or_else(|| raw_method.strip_prefix("aria2."))
+        .unwrap_or(raw_method);
 
     match method {
         "addUri" => {
@@ -583,7 +633,7 @@ async fn dispatch_value(state: &RpcState, raw: Value, bearer_ok: bool) -> JsonRp
             state.manager.trigger_shutdown();
             JsonRpcResponse::ok(id, Value::String("OK".to_string()))
         }
-        _ => JsonRpcResponse::err(id, -32601, format!("Method not found: {}", req.method)),
+        _ => JsonRpcResponse::err(id, -32601, format!("Method not found: {raw_method}")),
     }
 }
 

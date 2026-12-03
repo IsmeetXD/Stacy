@@ -291,6 +291,100 @@ async fn test_aria2_frontend_compat_multicall_version_and_cors() {
     assert_eq!(purge["result"], "OK");
 }
 
+#[tokio::test]
+async fn test_websocket_blocks_events_until_authenticated() {
+    let manager = JobManager::new(
+        Arc::new(DummyRunner {
+            block_first: AtomicBool::new(false),
+        }),
+        2,
+    );
+    let app = build_rpc_router(
+        manager,
+        RpcConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: Some("ws-gate-secret".to_string()),
+            default_options: TransferOptions::default(),
+            allow_origin_all: false,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Connect WebSocket WITHOUT Bearer header.
+    let mut ws = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let hs = format!(
+        "GET /jsonrpc HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(hs.as_bytes()).await.unwrap();
+    let mut hs_buf = [0u8; 512];
+    let n = ws.read(&mut hs_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&hs_buf[..n]).contains("101 Switching Protocols"));
+
+    // Trigger an HTTP job while WS is unauthenticated -> WS must NOT receive event push.
+    let _ = reqwest_free_http_post(
+        addr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "stacy.addUri",
+            "params": ["token:ws-gate-secret", ["https://example.com/unauthed-check.bin"]]
+        }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let unauthed_recv = tokio::time::timeout(
+        std::time::Duration::from_millis(80),
+        read_ws_text_frame(&mut ws),
+    )
+    .await;
+    assert!(
+        unauthed_recv.is_err(),
+        "unauthenticated WS client should not receive event notifications"
+    );
+
+    // Authenticate over WebSocket via token param, then trigger another job -> WS receives push.
+    let auth_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "stacy.getVersion",
+        "params": ["token:ws-gate-secret"]
+    })
+    .to_string();
+    write_ws_masked_text_frame(&mut ws, auth_req.as_bytes()).await;
+    let auth_resp = read_ws_text_frame(&mut ws).await;
+    assert!(auth_resp.contains("\"result\""));
+
+    let _ = reqwest_free_http_post(
+        addr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "stacy.addUri",
+            "params": ["token:ws-gate-secret", ["https://example.com/authed-check.bin"]]
+        }),
+    )
+    .await;
+    let evt_frame = read_ws_text_frame(&mut ws).await;
+    assert!(evt_frame.contains("stacy.onDownload"));
+}
+
+async fn write_ws_masked_text_frame(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(payload.len() + 8);
+    frame.push(0x81); // FIN + text opcode
+    assert!(payload.len() < 126);
+    frame.push(0x80 | (payload.len() as u8)); // MASK=1
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
 async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> String {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).await.unwrap();

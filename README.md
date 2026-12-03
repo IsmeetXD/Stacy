@@ -221,6 +221,7 @@ cargo run --release -p stacy-core --example bench_engine
 
 ---
 
-## License
+## Security & License
 
-Dual-licensed under **MIT OR Apache-2.0**. See [Cargo.toml](Cargo.toml) for workspace metadata.
+- **Security Policy:** See [SECURITY.md](SECURITY.md) for security guarantees and private vulnerability reporting.
+- **License:** Dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)**. See [Cargo.toml](Cargo.toml) for workspace metadata.
