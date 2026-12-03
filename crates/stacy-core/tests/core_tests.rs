@@ -31,6 +31,8 @@ fn test_path_traversal_rejection() {
         PathBuf::from("folder/sub/file.bin")
     );
     assert_eq!(sanitize_filename("../evil.exe").unwrap(), "evil.exe");
+    assert!(sanitize_filename("evil\r\nname").is_err());
+    assert!(sanitize_filename("C:evil.exe").is_err());
 }
 
 #[test]

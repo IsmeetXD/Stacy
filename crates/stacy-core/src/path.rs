@@ -43,7 +43,7 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
 /// Sanitizes a single filename component (for `Content-Disposition` or URL path basename).
 pub fn sanitize_filename(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_matches('"');
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(StacyError::InvalidPath(raw.to_string()));
     }
     let base = trimmed
@@ -51,7 +51,11 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
         .next()
         .unwrap_or(trimmed)
         .trim();
-    if base.is_empty() || base == "." || base == ".." {
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || (base.len() >= 2 && base.as_bytes()[1] == b':')
+    {
         return Err(StacyError::InvalidPath(raw.to_string()));
     }
     Ok(base.to_string())

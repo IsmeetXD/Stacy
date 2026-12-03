@@ -141,6 +141,7 @@ async fn fetch_metadata_from_peer(
 
     write_message(&mut stream, &encode_ext_handshake(None)).await?;
 
+    const MAX_METADATA_SIZE: usize = 16 * 1024 * 1024;
     let mut total_size: Option<usize> = None;
     let mut pieces: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut requested = false;
@@ -154,7 +155,14 @@ async fn fetch_metadata_from_peer(
         if let PeerMessage::Extended { ext_id, payload } = msg {
             if ext_id == 0 {
                 let info = decode_ext_handshake(&payload)?;
-                total_size = info.metadata_size;
+                if let Some(sz) = info.metadata_size {
+                    if sz == 0 || sz > MAX_METADATA_SIZE {
+                        return Err(StacyError::Protocol(format!(
+                            "Invalid ut_metadata size from peer: {sz}"
+                        )));
+                    }
+                    total_size = Some(sz);
+                }
                 if let (Some(mid), Some(sz)) = (info.ut_metadata_id, total_size)
                     && !requested
                 {
@@ -172,9 +180,17 @@ async fn fetch_metadata_from_peer(
                 }) = decode_ut_metadata_msg(&payload)
             {
                 let sz = total_size.unwrap_or(tsz);
+                if sz == 0 || sz > MAX_METADATA_SIZE {
+                    return Err(StacyError::Protocol(format!(
+                        "Invalid ut_metadata size from peer: {sz}"
+                    )));
+                }
                 total_size = Some(sz);
-                pieces.insert(piece, data);
                 let expected = sz.div_ceil(METADATA_PIECE_SIZE);
+                if piece >= expected || data.len() > METADATA_PIECE_SIZE {
+                    continue;
+                }
+                pieces.entry(piece).or_insert(data);
                 if pieces.len() == expected {
                     let mut raw = Vec::with_capacity(sz);
                     for p in 0..expected {
@@ -846,10 +862,11 @@ async fn run_peer_session(
                         if let Some((cur_idx, cur_off, cur_len)) = current_piece
                             && index as usize == cur_idx
                         {
-                            let b_idx = (begin / BLOCK_SIZE) as u32;
+                            let b_idx = begin / BLOCK_SIZE;
                             let start = begin as usize;
-                            let end = start + data.len();
-                            if end <= piece_buf.len() {
+                            if let Some(end) = start.checked_add(data.len())
+                                && end <= piece_buf.len()
+                            {
                                 let dl_lim = swarm.lock().await.dl_limiter.clone();
                                 dl_lim.acquire(data.len()).await;
                                 session_dl_bytes += data.len() as u64;
@@ -944,9 +961,10 @@ async fn run_peer_session(
                             && let Some(mid) = peer_ut_metadata
                         {
                             let raw_info = swarm.lock().await.meta.raw_info.clone();
-                            let start = piece * METADATA_PIECE_SIZE;
-                            if start < raw_info.len() {
-                                let end = (start + METADATA_PIECE_SIZE).min(raw_info.len());
+                            if let Some(start) = piece.checked_mul(METADATA_PIECE_SIZE)
+                                && start < raw_info.len()
+                            {
+                                let end = start.saturating_add(METADATA_PIECE_SIZE).min(raw_info.len());
                                 let msg = encode_ut_metadata_data(
                                     mid,
                                     piece,

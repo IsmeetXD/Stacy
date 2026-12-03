@@ -257,6 +257,17 @@ async fn dispatch_json_payload(state: &RpcState, payload: Value, bearer_ok: bool
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_bearer_header(headers: &HeaderMap, secret: Option<&str>) -> bool {
     let Some(expected) = secret else {
         return true;
@@ -265,7 +276,7 @@ fn check_bearer_header(headers: &HeaderMap, secret: Option<&str>) -> bool {
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .is_some_and(|tok| tok == expected)
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
 }
 
 async fn dispatch_value_tracked(
@@ -347,7 +358,7 @@ async fn dispatch_value_tracked(
         let valid = params
             .first()
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s == expected_tok);
+            .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_tok.as_bytes()));
         if !valid {
             return (JsonRpcResponse::err(id, 1, "Unauthorized"), false);
         }

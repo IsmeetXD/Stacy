@@ -280,3 +280,51 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn test_cookies_are_scoped_by_domain_path_and_scheme() {
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_cookie_scope_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cookie_file = dir.join("cookies.txt");
+    std::fs::write(
+        &cookie_file,
+        "127.0.0.1\tFALSE\t/allowed\tFALSE\t0\tpub\t1\n\
+         127.0.0.1\tFALSE\t/allowed\tTRUE\t0\tsec\t2\n\
+         evil.example\tFALSE\t/\tFALSE\t0\tleak\tsecret\n",
+    )
+    .unwrap();
+
+    async fn echo_cookies(headers: HeaderMap) -> impl IntoResponse {
+        let cookie = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        (StatusCode::OK, cookie)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/allowed/file.txt", get(echo_cookies))
+        .route("/other/file.txt", get(echo_cookies));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut options = TransferOptions::default();
+    options.load_cookies = Some(cookie_file);
+
+    let u_allowed = Url::parse(&format!("http://{addr}/allowed/file.txt")).unwrap();
+    let (body_allowed, _) = stacy_http::download_to_memory(&u_allowed, &options)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body_allowed).unwrap(), "pub=1");
+
+    let u_other = Url::parse(&format!("http://{addr}/other/file.txt")).unwrap();
+    let (body_other, _) = stacy_http::download_to_memory(&u_other, &options)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body_other).unwrap(), "");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

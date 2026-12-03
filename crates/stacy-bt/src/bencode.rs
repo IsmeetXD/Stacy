@@ -86,8 +86,10 @@ impl BVal {
     }
 }
 
+const MAX_BENCODE_DEPTH: usize = 64;
+
 pub fn decode(input: &[u8]) -> Result<BVal> {
-    let (val, rest, _) = decode_with_span(input, false)?;
+    let (val, rest, _) = decode_with_span(input, false, 0)?;
     if !rest.is_empty() {
         return Err(StacyError::Bencode(
             "Trailing bytes after bencoded value".to_string(),
@@ -97,20 +99,29 @@ pub fn decode(input: &[u8]) -> Result<BVal> {
 }
 
 pub fn decode_prefix(input: &[u8]) -> Result<(BVal, &[u8])> {
-    let (val, rest, _) = decode_with_span(input, false)?;
+    let (val, rest, _) = decode_with_span(input, false, 0)?;
     Ok((val, rest))
 }
 
 /// Decodes a `.torrent` metainfo file and returns `(parsed_root, exact_raw_info_bytes)`.
 pub fn decode_torrent_with_raw_info(input: &[u8]) -> Result<(BVal, Vec<u8>)> {
-    let (val, _rest, info_slice) = decode_with_span(input, true)?;
+    let (val, _rest, info_slice) = decode_with_span(input, true, 0)?;
     let raw_info = info_slice
         .ok_or_else(|| StacyError::Bencode("Torrent missing 'info' dictionary".to_string()))?
         .to_vec();
     Ok((val, raw_info))
 }
 
-fn decode_with_span(input: &[u8], capture_top_info: bool) -> Result<(BVal, &[u8], Option<&[u8]>)> {
+fn decode_with_span(
+    input: &[u8],
+    capture_top_info: bool,
+    depth: usize,
+) -> Result<(BVal, &[u8], Option<&[u8]>)> {
+    if depth > MAX_BENCODE_DEPTH {
+        return Err(StacyError::Bencode(
+            "Bencode nesting depth exceeded".to_string(),
+        ));
+    }
     let first = *input
         .first()
         .ok_or_else(|| StacyError::Bencode("Unexpected end of input".to_string()))?;
@@ -140,7 +151,7 @@ fn decode_with_span(input: &[u8], capture_top_info: bool) -> Result<(BVal, &[u8]
                 if next == b'e' {
                     return Ok((BVal::List(list), &rest[1..], None));
                 }
-                let (item, after, _) = decode_with_span(rest, false)?;
+                let (item, after, _) = decode_with_span(rest, false, depth + 1)?;
                 list.push(item);
                 rest = after;
             }
@@ -155,14 +166,14 @@ fn decode_with_span(input: &[u8], capture_top_info: bool) -> Result<(BVal, &[u8]
                 if next == b'e' {
                     return Ok((BVal::Dict(map), &rest[1..], captured_info));
                 }
-                let (k_val, after_key, _) = decode_with_span(rest, false)?;
+                let (k_val, after_key, _) = decode_with_span(rest, false, depth + 1)?;
                 let BVal::Bytes(key) = k_val else {
                     return Err(StacyError::Bencode(
                         "Dictionary key must be byte string".to_string(),
                     ));
                 };
                 let val_start = after_key;
-                let (v_val, after_val, _) = decode_with_span(after_key, false)?;
+                let (v_val, after_val, _) = decode_with_span(after_key, false, depth + 1)?;
                 if capture_top_info && key == b"info" {
                     let consumed = val_start.len() - after_val.len();
                     captured_info = Some(&val_start[..consumed]);

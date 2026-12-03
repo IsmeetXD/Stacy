@@ -59,13 +59,6 @@ fn build_client_with_mode(options: &TransferOptionsProxyRef<'_>, http1_only: boo
         }
     }
 
-    if let Some(cookie_path) = options.load_cookies
-        && let Some(cookie_hdr) = load_netscape_cookies(cookie_path)
-        && let Ok(val) = HeaderValue::from_str(&cookie_hdr)
-    {
-        headers.insert(COOKIE, val);
-    }
-
     let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
     let mut builder = Client::builder()
         .user_agent(options.user_agent)
@@ -143,6 +136,7 @@ pub async fn probe_url(
             &active_client,
             url,
             auth_header.as_deref(),
+            options.load_cookies.as_deref(),
             options.save_cookies.as_deref(),
         )
         .await
@@ -191,11 +185,16 @@ async fn probe_once(
     client: &Client,
     url: &Url,
     auth_header: Option<&str>,
+    load_cookies: Option<&Path>,
     save_cookies: Option<&Path>,
 ) -> std::result::Result<HttpProbe, ProbeFailure> {
+    let cookie_hdr = load_cookies.and_then(|p| cookies_for_url(p, url));
     let mut req = client.head(url.clone());
     if let Some(auth) = auth_header {
         req = req.header(AUTHORIZATION, auth);
+    }
+    if let Some(ref c) = cookie_hdr {
+        req = req.header(COOKIE, c);
     }
     let head_err = match req.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -213,6 +212,9 @@ async fn probe_once(
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some(auth) = auth_header {
         get_req = get_req.header(AUTHORIZATION, auth);
+    }
+    if let Some(ref c) = cookie_hdr {
+        get_req = get_req.header(COOKIE, c);
     }
     let get_resp = get_req.send().await.map_err(|e| {
         let msg = match head_err {
@@ -291,7 +293,12 @@ pub async fn download_range(
     len: u64,
     options: &stacy_core::TransferOptions,
 ) -> Result<Bytes> {
-    let end = start + len - 1;
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+    let end = start
+        .checked_add(len - 1)
+        .ok_or_else(|| StacyError::Protocol("HTTP range offset overflow".to_string()))?;
     let range_hdr = format!("bytes={start}-{end}");
     let mut req = client
         .get(url.clone())
@@ -299,6 +306,13 @@ pub async fn download_range(
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some(auth) = resolve_basic_auth(url, options) {
         req = req.header(AUTHORIZATION, auth);
+    }
+    if let Some(cookie_hdr) = options
+        .load_cookies
+        .as_deref()
+        .and_then(|p| cookies_for_url(p, url))
+    {
+        req = req.header(COOKIE, cookie_hdr);
     }
     let resp = req
         .send()
@@ -311,11 +325,18 @@ pub async fn download_range(
             resp.status()
         )));
     }
-    let mut out = Vec::with_capacity(len as usize);
+    let expected_len = usize::try_from(len)
+        .map_err(|_| StacyError::Protocol("HTTP range length exceeds memory capacity".to_string()))?;
+    let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let part = chunk
             .map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
+        if out.len().saturating_add(part.len()) > expected_len {
+            return Err(StacyError::Protocol(format!(
+                "HTTP range body exceeded requested {len} bytes"
+            )));
+        }
         out.extend_from_slice(&part);
     }
     if out.len() as u64 != len {
@@ -344,6 +365,13 @@ async fn send_get_with_retries(
         let mut req = active_client.get(url.clone());
         if let Some(ref auth) = auth_header {
             req = req.header(AUTHORIZATION, auth);
+        }
+        if let Some(cookie_hdr) = options
+            .load_cookies
+            .as_deref()
+            .and_then(|p| cookies_for_url(p, url))
+        {
+            req = req.header(COOKIE, cookie_hdr);
         }
 
         let send_res = if let Some(rx) = cancel_rx.as_deref_mut() {
@@ -778,17 +806,63 @@ fn parse_duplicate_links(val: &str) -> Vec<String> {
     out
 }
 
-fn load_netscape_cookies(path: &Path) -> Option<String> {
+fn cookie_domain_matches(host: &str, domain: &str, include_subdomains: bool) -> bool {
+    let host_l = host.trim_end_matches('.').to_ascii_lowercase();
+    let dom_l = domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    if host_l.is_empty() || dom_l.is_empty() {
+        return false;
+    }
+    if host_l == dom_l {
+        return true;
+    }
+    include_subdomains
+        && host_l.ends_with(&dom_l)
+        && host_l.as_bytes().get(host_l.len() - dom_l.len() - 1) == Some(&b'.')
+}
+
+fn cookies_for_url(path: &Path, url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let req_path = url.path();
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
     let content = std::fs::read_to_string(path).ok()?;
     let mut pairs = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let effective = trimmed.strip_prefix("#HttpOnly_").unwrap_or(trimmed);
+        if effective.is_empty() || effective.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('\t').collect();
-        if cols.len() >= 7 {
-            pairs.push(format!("{}={}", cols[5], cols[6]));
+        let cols: Vec<&str> = effective.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0];
+        let include_subdomains = cols[1].eq_ignore_ascii_case("TRUE") || domain.starts_with('.');
+        let cookie_path = cols[2];
+        let secure_only = cols[3].eq_ignore_ascii_case("TRUE");
+        let expires = cols[4].trim().parse::<u64>().unwrap_or(0);
+
+        if secure_only && !is_https {
+            continue;
+        }
+        if expires > 0 && expires <= now_secs {
+            continue;
+        }
+        if !cookie_domain_matches(host, domain, include_subdomains) {
+            continue;
+        }
+        if !cookie_path.is_empty() && !req_path.starts_with(cookie_path) {
+            continue;
+        }
+        let name = cols[5].trim();
+        let val = cols[6].trim();
+        if !name.is_empty() {
+            pairs.push(format!("{name}={val}"));
         }
     }
     if pairs.is_empty() {
@@ -798,11 +872,17 @@ fn load_netscape_cookies(path: &Path) -> Option<String> {
     }
 }
 
+fn sanitize_cookie_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '\t')
+        .collect()
+}
+
 fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
     let Some(path) = save_path else {
         return;
     };
-    let host = resp.url().host_str().unwrap_or("localhost");
+    let host = sanitize_cookie_field(resp.url().host_str().unwrap_or("localhost"));
     let secure = if resp.url().scheme().eq_ignore_ascii_case("https") {
         "TRUE"
     } else {
@@ -814,8 +894,12 @@ fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
         let Some((name, rest)) = raw.split_once('=') else {
             continue;
         };
-        let value = rest.split(';').next().unwrap_or("").trim();
-        lines.push(format!("{host}\tFALSE\t/\t{secure}\t0\t{}\t{value}", name.trim()));
+        let clean_name = sanitize_cookie_field(name.trim());
+        if clean_name.is_empty() {
+            continue;
+        }
+        let clean_val = sanitize_cookie_field(rest.split(';').next().unwrap_or("").trim());
+        lines.push(format!("{host}\tFALSE\t/\t{secure}\t0\t{clean_name}\t{clean_val}"));
     }
     if lines.is_empty() {
         return;
@@ -823,7 +907,8 @@ fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut existing = std::fs::read_to_string(path).unwrap_or_else(|_| "# Netscape HTTP Cookie File\n".to_string());
+    let mut existing =
+        std::fs::read_to_string(path).unwrap_or_else(|_| "# Netscape HTTP Cookie File\n".to_string());
     if !existing.ends_with('\n') {
         existing.push('\n');
     }
@@ -831,5 +916,11 @@ fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
         existing.push_str(&l);
         existing.push('\n');
     }
-    let _ = std::fs::write(path, existing);
+    if std::fs::write(path, existing).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 }

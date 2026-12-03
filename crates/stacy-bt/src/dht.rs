@@ -147,7 +147,7 @@ impl DhtDiscovery {
 
                 match recv_res {
                     Ok(Ok((pkt, from))) => {
-                        if !self.known_nodes.contains(&from) {
+                        if !self.known_nodes.contains(&from) && self.known_nodes.len() < 256 {
                             self.known_nodes.push(from);
                         }
                         if let Ok(root) = decode(&pkt)

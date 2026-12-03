@@ -403,3 +403,11 @@ async fn test_udp_tracker_mse_encryption_fast_ext_and_lpd() {
     assert_eq!(layout.files[1].relative_path, std::path::PathBuf::from("renamed/custom_b.bin"));
     let _ = BtEncryptionMode::Auto;
 }
+
+#[test]
+fn test_bencode_rejects_excessive_nesting_depth() {
+    let mut deeply_nested = vec![b'l'; 200];
+    deeply_nested.extend(vec![b'e'; 200]);
+    let err = stacy_bt::decode(&deeply_nested).unwrap_err();
+    assert!(err.to_string().contains("depth"));
+}
