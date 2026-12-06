@@ -10,8 +10,19 @@ pub struct NetrcEntry {
 }
 
 pub fn lookup_default_netrc(host: &str) -> Option<(String, String)> {
-    let path = home_dir()?.join(".netrc");
-    lookup_netrc_file(&path, host)
+    let home = home_dir()?;
+    let primary = home.join(".netrc");
+    if primary.exists() {
+        return lookup_netrc_file(&primary, host);
+    }
+    #[cfg(windows)]
+    {
+        let win_netrc = home.join("_netrc");
+        if win_netrc.exists() {
+            return lookup_netrc_file(&win_netrc, host);
+        }
+    }
+    None
 }
 
 pub fn lookup_netrc_file(path: &Path, host: &str) -> Option<(String, String)> {

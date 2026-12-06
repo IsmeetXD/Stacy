@@ -8,11 +8,27 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 
 ## Key Highlights
 
+- **Cross-Platform & Multi-Architecture:** First-class prebuilt binaries and native packages for **macOS** (Apple Silicon & Intel), **Linux** (`x86_64` / AMD64 & `aarch64` / ARM64 across Debian, Ubuntu, Fedora, RHEL, openSUSE, Arch, and Alpine/musl), and **Windows** (`x64` & `ARM64`).
 - **100% Safe Rust Core & Parsers:** Enforces `#![forbid(unsafe_code)]` across `stacy-core` and all protocol crates (`stacy-http`, `stacy-ftp`, `stacy-sftp`, `stacy-bt`, `stacy-metalink`, `stacy-rpc`).
-- **Unified Piece & Storage Engine:** Coordinates concurrent workers across protocols into a shared `PieceStore` bitmap with atomic `<target>.stacy` resume state, OS-native preallocation (`F_PREALLOCATE` / `fallocate`), bounded file descriptor pooling, and an optional in-memory write-coalescing cache (`--disk-cache`).
+- **Unified Piece & Storage Engine:** Coordinates concurrent workers across protocols into a shared `PieceStore` bitmap with atomic `<target>.stacy` resume state, OS-native preallocation (`F_PREALLOCATE` / `fallocate` / NTFS allocation), bounded file descriptor pooling, and an optional in-memory write-coalescing cache (`--disk-cache`).
 - **Multi-Source & Hybrid Swarming:** Supports multi-mirror HTTP failover, Metalink chunk verification with automatic mirror failover, BEP-19 Web-Seeding, and hybrid HTTP/FTP + BitTorrent transfers (`-T`).
-- **`aria2`-Compatible JSON-RPC 2.0 Daemon:** Exposes HTTP `POST /jsonrpc` and WebSocket `GET /jsonrpc` with token/bearer auth (`--rpc-secret`), CORS (`--rpc-allow-origin-all`), `system.multicall`, and live WebSocket event notifications.
+- **`aria2`-Compatible JSON-RPC 2.0 Daemon:** Exposes HTTP `POST /jsonrpc` and WebSocket `GET /jsonrpc` with token/bearer auth (`--rpc-secret`), CORS (`--rpc-allow-origin-all`), `system.multicall`, dynamic `changeOption` throttling, and live WebSocket event notifications.
 - **Secure by Default:** Rejects path traversal in torrent file lists, Metalink filenames, and `Content-Disposition` headers; verifies TLS certificates and SSH `~/.ssh/known_hosts` by default; enforces BEP-27 private torrent rules (`private = 1`); and binds RPC to `127.0.0.1` unless `--rpc-listen-all` is specified.
+
+---
+
+## Supported Platforms & Architectures
+
+`stacy` builds and ships native release artifacts for every major desktop and server platform:
+
+| Operating System | Architectures | Distribution / Package Formats |
+| :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`arm64` / `aarch64`) & Intel (`x86_64`) | One-line `install.sh`, `.tar.gz` binaries, Homebrew formula ([`stacy.rb`](packaging/homebrew/stacy.rb)) |
+| **Linux — Debian / Ubuntu** | `amd64` (`x86_64`) & `arm64` (`aarch64`) | Native `.deb` packages (static `musl` binary + man page + completions), `install.sh` |
+| **Linux — Fedora / RHEL / Rocky / Alma / openSUSE** | `x86_64` (AMD64) & `aarch64` (ARM64) | Native `.rpm` packages (static `musl` binary + man page + completions), `install.sh` |
+| **Linux — Arch / Manjaro / EndeavourOS** | `x86_64` & `aarch64` | Arch [`PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`), `install.sh` |
+| **Linux — Alpine & Any Distro** | `x86_64` & `aarch64` | Zero-dependency static `unknown-linux-musl` & `unknown-linux-gnu` `.tar.gz` archives |
+| **Windows** | `x64` (Intel/AMD `x86_64`) & `ARM64` (`aarch64`) | Native `.zip` binaries (`stacy.exe`), PowerShell completions, `_netrc` & `%APPDATA%` support |
 
 ---
 
@@ -32,8 +48,8 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 | Protocol | Capabilities |
 | :--- | :--- |
 | **HTTP / HTTPS** | Segmented `Range` downloads (`-s`, `-x`, `-k`), `HEAD` / `GET 0-0` probe, multi-mirror failover, redirects, `Content-Disposition` filename sanitization, `gzip`/`deflate`/`brotli`, `rustls` TLS, custom CA (`--ca-certificate`) & client PEM identity (`--certificate`), Basic/Bearer auth, `.netrc`, Netscape cookie load/save, HTTP/SOCKS5 proxy (`--all-proxy`), RFC 3230 `Digest` verification, and RFC 6249 `Link: rel=duplicate` mirrors. |
-| **FTP / FTPS** | Passive (`PASV`/`EPSV`) default and active mode (`--ftp-active`), `SIZE` & `MDTM`, `REST` offset resume, explicit TLS (`AUTH TLS`), implicit FTPS (`--ftps-implicit` / port `990`), and `.netrc` / URI credentials. |
-| **SFTP** | SSH transport via `russh` + `russh-sftp` with explicit key (`--ssh-key`), `~/.ssh/id_ed25519` / `id_rsa`, `ssh-agent` (Unix), and password auth; strict `~/.ssh/known_hosts` verification (`--no-ssh-strict-host-key` to disable); concurrent chunked transfers over multiplexed SFTP channels with `.stacy` resume. |
+| **FTP / FTPS** | Passive (`PASV`/`EPSV`) default and active mode (`--ftp-active`), `SIZE` & `MDTM`, segmented multi-connection transfers (`-s`, `-x`) with `.stacy` resume, `REST` offset resume, explicit TLS (`AUTH TLS`), implicit FTPS (`--ftps-implicit` / port `990`), and `.netrc` / `_netrc` / URI credentials. |
+| **SFTP** | SSH transport via `russh` + `russh-sftp` with explicit key (`--ssh-key`), `~/.ssh/id_ed25519` / `id_rsa`, `STACY_SSH_PASSPHRASE`, `ssh-agent` (Unix), and password auth; strict `~/.ssh/known_hosts` verification (`--no-ssh-strict-host-key` to disable); concurrent chunked transfers over multiplexed SFTP channels with `.stacy` resume. |
 | **BitTorrent** | Local `.torrent`, remote `.torrent` URLs (`--follow-torrent`), Magnet URIs with BEP-9/10 `ut_metadata`, HTTP(S) & UDP trackers (BEP-15) with multi-tracker tiers, IPv4 & IPv6 Mainline DHT (BEP-5/32) with persisted routing cache, PEX (`ut_pex`), Local Peer Discovery (`--disable-lpd`), BEP-6 Fast Extension, RC4 Message Stream Encryption (`--bt-encryption`), rarest-first & endgame piece selection, optimistic unchoking, BEP-19 Web-Seeding, hybrid `-T`, selective downloads (`-S`, `--select-file`, `--index-out`), seeding limits (`--seed-time`, `--seed-ratio`, `--bt-seed-unverified`), and strict BEP-27 private torrent isolation. |
 | **Metalink** | Metalink v4 (RFC 5854), v3.0, and Metalink/HTTP (RFC 6249); mirror ranking by location (`--metalink-location`), protocol (`--metalink-preferred-protocol`), OS (`--metalink-os`), language (`--metalink-language`), and priority; per-chunk & whole-file checksum validation (`sha-512`, `sha-256`, `sha-1`, `md5`) with automatic mirror failover; and `metalink:metaurl` BitTorrent fallback. |
 
@@ -41,15 +57,57 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 
 ## Installation
 
-### One-Line Installer (macOS & Linux)
+### One-Line Installer (macOS Apple Silicon/Intel & All Linux Distros)
 
 ```sh
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/IsmeetXD/Stacy/main/install.sh)"
 ```
 
-This downloads the matching release archive from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases) (automatically selecting `apple-darwin`, `unknown-linux-gnu` for glibc 2.35+, or static `unknown-linux-musl` for Alpine / older Linux distros), verifies its SHA-256 checksum against `SHA256SUMS.txt`, and installs `stacy` into `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`. Set `STACY_LIBC=musl` to force the static Linux binary.
+`install.sh` automatically detects your OS and CPU architecture (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `unknown-linux-gnu` for glibc 2.35+, or static `unknown-linux-musl` for Alpine and older Linux distributions), verifies the SHA-256 checksum against `SHA256SUMS.txt`, clears macOS quarantine attributes if present, and installs `stacy` into `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`. Set `STACY_LIBC=musl` (or pass `--dir` / `--version`) to customize the installation.
 
-*(Windows users can download `stacy-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).)*
+### macOS (Apple Silicon & Intel)
+
+- **Quick Install:** Run the one-line installer above (supports both `arm64` M-series and `x86_64` Intel Macs).
+- **Homebrew:**
+
+```sh
+brew install --build-from-source packaging/homebrew/stacy.rb
+```
+
+### Linux Distributions (`.deb`, `.rpm`, Arch, Alpine)
+
+- **Debian / Ubuntu / Linux Mint / Pop!_OS (`.deb`, `amd64` & `arm64`):**
+
+```sh
+# Replace VERSION and ARCH (amd64 or arm64) from GitHub Releases
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.4_amd64.deb"
+sudo apt install ./stacy_0.1.4_amd64.deb
+```
+
+- **Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (`.rpm`, `x86_64` & `aarch64`):**
+
+```sh
+# Replace VERSION and ARCH (x86_64 or aarch64) from GitHub Releases
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.4-1.x86_64.rpm"
+sudo dnf install ./stacy-0.1.4-1.x86_64.rpm
+```
+
+- **Arch Linux (`x86_64` & `aarch64`):**
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+- **Alpine / Container / Older Linux:** Use `install.sh` (automatically picks the static `musl` binary) or download `stacy-x86_64-unknown-linux-musl.tar.gz` / `stacy-aarch64-unknown-linux-musl.tar.gz` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).
+
+### Windows (`x64` Intel/AMD & `ARM64`)
+
+Download `stacy-x86_64-pc-windows-msvc.zip` (64-bit Intel/AMD) or `stacy-aarch64-pc-windows-msvc.zip` (Windows on ARM) from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases), extract `stacy.exe`, and place it in a directory on your `PATH`.
+
+```powershell
+# Optional: generate PowerShell tab-completions
+stacy --generate-completions powershell | Out-File -Append $PROFILE
+```
 
 ### Build & Install from Source
 
@@ -137,7 +195,7 @@ stacy --metalink-location=us,de --metalink-preferred-protocol=https release.meta
 ### Shell Completions & Man Page
 
 ```sh
-# Generate shell completions (bash, zsh, fish)
+# Generate shell completions (bash, zsh, fish, powershell)
 stacy --generate-completions zsh > _stacy
 
 # Generate troff man page
@@ -148,7 +206,7 @@ stacy --generate-man > stacy.1
 
 ## Configuration (`stacy.toml`)
 
-By default, `stacy` loads settings from `$XDG_CONFIG_HOME/stacy/stacy.toml` or `~/.config/stacy/stacy.toml` (override with `--conf-path` or skip with `--no-conf`). CLI flags always take precedence over config file values. In daemon mode (`--enable-rpc`), sending `SIGHUP` reloads `stacy.toml` dynamically without restarting active jobs.
+By default, `stacy` loads settings from `$XDG_CONFIG_HOME/stacy/stacy.toml` or `~/.config/stacy/stacy.toml` on macOS/Linux, and `%APPDATA%\stacy\stacy.toml` (or `~/.config/stacy/stacy.toml`) on Windows. Override with `--conf-path` or skip with `--no-conf`. CLI flags always take precedence over config file values. In daemon mode (`--enable-rpc`) on Unix, sending `SIGHUP` reloads `stacy.toml` dynamically without restarting active jobs.
 
 ```toml
 dir = "/Users/alice/Downloads"

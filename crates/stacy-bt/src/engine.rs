@@ -23,8 +23,8 @@ use crate::tracker::{TrackerEvent, announce_tracker};
 use crate::wire::{
     BLOCK_SIZE, Handshake, METADATA_PIECE_SIZE, PeerMessage, UtMetadataMsg, decode_bitfield,
     decode_ext_handshake, decode_ut_metadata_msg, decode_ut_pex_added, encode_bitfield,
-    encode_ext_handshake, encode_ut_metadata_data, encode_ut_metadata_request, read_handshake,
-    read_message, write_handshake, write_message,
+    encode_ext_handshake, encode_ut_metadata_data, encode_ut_metadata_request, encode_ut_pex_added,
+    read_handshake, read_message, write_handshake, write_message,
 };
 
 pub fn generate_peer_id() -> [u8; 20] {
@@ -227,6 +227,7 @@ struct SwarmState {
     last_save: Instant,
     uploaded_bytes: u64,
     active_peers: usize,
+    known_peers: Vec<SocketAddr>,
 }
 
 impl SwarmState {
@@ -287,6 +288,15 @@ pub async fn download_torrent(
     let num_pieces = store.num_pieces();
     let (have_tx, _) = broadcast::channel(512);
 
+    let dl_limiter = progress.dl_limiter();
+    if options.max_download_limit > 0 && dl_limiter.bytes_per_sec() == 0 {
+        dl_limiter.set_rate(options.max_download_limit);
+    }
+    let ul_limiter = progress.ul_limiter();
+    if options.max_upload_limit > 0 && ul_limiter.bytes_per_sec() == 0 {
+        ul_limiter.set_rate(options.max_upload_limit);
+    }
+
     let swarm = Arc::new(Mutex::new(SwarmState {
         store,
         rarity: vec![0; num_pieces],
@@ -295,12 +305,13 @@ pub async fn download_torrent(
         peer_id,
         disk,
         control_path: control_path.clone(),
-        dl_limiter: RateLimiter::new(options.max_download_limit),
-        ul_limiter: RateLimiter::new(options.max_upload_limit),
+        dl_limiter,
+        ul_limiter,
         progress: progress.clone(),
         last_save: Instant::now(),
         uploaded_bytes: 0,
         active_peers: 0,
+        known_peers: Vec::new(),
     }));
 
     // Bind inbound listener for incoming peer connections & seeding.
@@ -323,9 +334,15 @@ pub async fn download_torrent(
             tokio::select! {
                 _ = cancel.changed() => break,
                 res = listener.accept() => {
-                    if let Ok((stream, _addr)) = res {
+                    if let Ok((stream, addr)) = res {
                         let s = Arc::clone(&accept_swarm);
                         tokio::spawn(async move {
+                            {
+                                let mut g = s.lock().await;
+                                if g.known_peers.len() < 256 && !g.known_peers.contains(&addr) {
+                                    g.known_peers.push(addr);
+                                }
+                            }
                             if let Ok(peer_stream) = accept_peer_stream(stream, &accept_ih, accept_enc).await {
                                 let _ = run_peer_session(s, peer_stream, false, None).await;
                             }
@@ -397,6 +414,12 @@ pub async fn download_torrent(
                         let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await else {
                             return;
                         };
+                        {
+                            let mut g = s.lock().await;
+                            if g.known_peers.len() < 256 && !g.known_peers.contains(&addr) {
+                                g.known_peers.push(addr);
+                            }
+                        }
                         match conn_enc {
                             BtEncryptionMode::Disable => {
                                 let _ = run_peer_session(s, PeerStream::Plain(stream), true, Some(ptx)).await;
@@ -429,6 +452,7 @@ pub async fn download_torrent(
     let res = loop {
         if progress.is_cancelled() {
             let guard = swarm.lock().await;
+            let _ = guard.disk.flush();
             let _ = guard.store.save_state(&guard.control_path);
             break Err(StacyError::Cancelled);
         }
@@ -542,20 +566,24 @@ async fn run_discovery_loop(
         (g.meta.clone(), g.peer_id)
     };
 
-    if options.enable_dht && !meta.private {
-        let mut dht = DhtDiscovery::load_or_new();
-        if let Ok(peers) = dht
-            .find_peers(&meta.info_hash, &meta.dht_nodes, options.dht_listen_port)
-            .await
-        {
-            for p in peers {
-                let _ = peer_tx.send(p).await;
-            }
-        }
-    }
-
+    let mut last_dht_query: Option<Instant> = None;
     let mut first = true;
     loop {
+        if options.enable_dht
+            && !meta.private
+            && last_dht_query.is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
+        {
+            let mut dht = DhtDiscovery::load_or_new();
+            if let Ok(peers) = dht
+                .find_peers(&meta.info_hash, &meta.dht_nodes, options.dht_listen_port)
+                .await
+            {
+                for p in peers {
+                    let _ = peer_tx.send(p).await;
+                }
+            }
+            last_dht_query = Some(Instant::now());
+        }
         let (uploaded, downloaded, left, cancelled) = {
             let g = swarm.lock().await;
             let done = g.store.completed_bytes();
@@ -712,8 +740,12 @@ async fn run_peer_session(
     let mut peer_choking = true;
     let mut am_interested = false;
     let mut peer_ut_metadata: Option<u8> = None;
+    let mut peer_ut_pex: Option<u8> = None;
+    let mut pex_sent_count: usize = 0;
     let mut choke_tick = tokio::time::interval(Duration::from_secs(15));
     choke_tick.tick().await;
+    let mut pex_tick = tokio::time::interval(Duration::from_secs(60));
+    pex_tick.tick().await;
     let mut session_dl_bytes: u64 = 0;
 
     let mut current_piece: Option<(usize, u64, u64)> = None;
@@ -775,6 +807,22 @@ async fn run_peer_session(
                         write_message(&mut writer, &PeerMessage::Choke).await?;
                     }
                     session_dl_bytes = 0;
+                }
+            }
+            _ = pex_tick.tick(), if !private_torrent && peer_ut_pex.is_some() => {
+                if let Some(pex_id) = peer_ut_pex {
+                    let new_peers: Vec<SocketAddr> = {
+                        let g = swarm.lock().await;
+                        if g.known_peers.len() > pex_sent_count {
+                            g.known_peers[pex_sent_count..].to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !new_peers.is_empty() {
+                        pex_sent_count += new_peers.len();
+                        write_message(&mut writer, &encode_ut_pex_added(pex_id, &new_peers)).await?;
+                    }
                 }
             }
             Ok(have_idx) = have_rx.recv() => {
@@ -955,6 +1003,7 @@ async fn run_peer_session(
                         if ext_id == 0 {
                             if let Ok(info) = decode_ext_handshake(&payload) {
                                 peer_ut_metadata = info.ut_metadata_id;
+                                peer_ut_pex = info.ut_pex_id;
                             }
                         } else if ext_id == 1
                             && let Ok(UtMetadataMsg::Request { piece }) = decode_ut_metadata_msg(&payload)

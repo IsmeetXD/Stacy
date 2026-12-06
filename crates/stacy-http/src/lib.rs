@@ -480,11 +480,16 @@ pub async fn download_http(
         progress.set_total_length(total);
     }
 
-    let limiter = RateLimiter::new(options.max_download_limit);
+    let limiter = progress.dl_limiter();
+    if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
+        limiter.set_rate(options.max_download_limit);
+    }
 
-    let can_segment = probe
-        .total_length
-        .is_some_and(|t| t > 0 && probe.accept_ranges && options.split > 1 && t >= options.min_split_size);
+    let can_segment = probe.total_length.is_some_and(|t| {
+        t > 0
+            && probe.accept_ranges
+            && (options.auto_continue || (options.split > 1 && t >= options.min_split_size))
+    });
 
     if can_segment {
         let total = probe.total_length.expect("checked");
@@ -519,10 +524,14 @@ async fn segmented_download(
     progress: &ProgressHandle,
     limiter: &RateLimiter,
 ) -> Result<()> {
-    let workers = options
-        .split
-        .min(options.max_connection_per_server.max(1) * urls.len())
-        .max(1);
+    let workers = if options.split > 1 && total_length >= options.min_split_size {
+        options
+            .split
+            .min(options.max_connection_per_server.max(1) * urls.len())
+            .max(1)
+    } else {
+        1
+    };
     let chunk_size = (total_length / (workers as u64 * 4))
         .clamp(256 * 1024, 1024 * 1024)
         .min(total_length)

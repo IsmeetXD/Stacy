@@ -42,6 +42,18 @@ pub fn default_config_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(xdg).join("stacy").join("stacy.toml"));
     }
+    #[cfg(windows)]
+    {
+        if let Some(home) = home_dir() {
+            let dot_cfg = home.join(".config").join("stacy").join("stacy.toml");
+            if dot_cfg.exists() {
+                return Some(dot_cfg);
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join("stacy").join("stacy.toml"));
+        }
+    }
     home_dir().map(|h| h.join(".config").join("stacy").join("stacy.toml"))
 }
 

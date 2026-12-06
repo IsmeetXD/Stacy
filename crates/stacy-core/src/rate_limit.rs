@@ -1,12 +1,14 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// Asynchronous token-bucket rate limiter (`bytes_per_sec == 0` means unlimited).
+/// Supports lock-free dynamic rate updates via `set_rate`.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     inner: Arc<Mutex<BucketState>>,
-    bytes_per_sec: u64,
+    bytes_per_sec: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -33,24 +35,44 @@ impl RateLimiter {
                 capacity: cap,
                 last_refill: Instant::now(),
             })),
-            bytes_per_sec,
+            bytes_per_sec: Arc::new(AtomicU64::new(bytes_per_sec)),
         }
     }
 
     pub fn bytes_per_sec(&self) -> u64 {
-        self.bytes_per_sec
+        self.bytes_per_sec.load(Ordering::Relaxed)
+    }
+
+    pub fn set_rate(&self, bytes_per_sec: u64) {
+        self.bytes_per_sec.store(bytes_per_sec, Ordering::Relaxed);
+        if let Ok(mut guard) = self.inner.try_lock() {
+            let cap = if bytes_per_sec == 0 {
+                0.0
+            } else {
+                (bytes_per_sec as f64).max(16384.0)
+            };
+            guard.capacity = cap;
+            guard.tokens = guard.tokens.min(cap);
+        }
     }
 
     pub async fn acquire(&self, bytes: usize) {
-        if self.bytes_per_sec == 0 || bytes == 0 {
+        if bytes == 0 {
             return;
         }
         let mut remaining = bytes as f64;
-        let rate = self.bytes_per_sec as f64;
 
         loop {
+            let current_bps = self.bytes_per_sec.load(Ordering::Relaxed);
+            if current_bps == 0 {
+                return;
+            }
+            let rate = current_bps as f64;
+            let cap = rate.max(16384.0);
+
             let wait = {
                 let mut guard = self.inner.lock().await;
+                guard.capacity = cap;
                 let now = Instant::now();
                 let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
                 guard.tokens = (guard.tokens + elapsed * rate).min(guard.capacity);

@@ -1,0 +1,44 @@
+# Maintainer: Stacy Contributors <https://github.com/IsmeetXD/Stacy>
+pkgname=stacy
+pkgver=0.1.4
+pkgrel=1
+pkgdesc="Fast, memory-safe multi-protocol CLI downloader and JSON-RPC 2.0 daemon"
+arch=('x86_64' 'aarch64')
+url="https://github.com/IsmeetXD/Stacy"
+license=('MIT' 'Apache-2.0')
+depends=('gcc-libs')
+makedepends=('cargo' 'cmake')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "Stacy-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "Stacy-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-targets
+}
+
+check() {
+  cd "Stacy-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "Stacy-$pkgver"
+  install -Dm755 "target/release/stacy" "$pkgdir/usr/bin/stacy"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+
+  "target/release/stacy" --generate-man | install -Dm644 /dev/stdin "$pkgdir/usr/share/man/man1/stacy.1"
+  "target/release/stacy" --generate-completions bash | install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/stacy"
+  "target/release/stacy" --generate-completions zsh | install -Dm644 /dev/stdin "$pkgdir/usr/share/zsh/site-functions/_stacy"
+  "target/release/stacy" --generate-completions fish | install -Dm644 /dev/stdin "$pkgdir/usr/share/fish/vendor_completions.d/stacy.fish"
+}

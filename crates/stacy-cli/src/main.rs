@@ -61,6 +61,7 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    Powershell,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1111,6 +1112,13 @@ fn render_completions(shell: CompletionShell) -> String {
             }
             out
         }
+        CompletionShell::Powershell => {
+            let quoted: Vec<String> = flags.iter().map(|f| format!("'{f}'")).collect();
+            format!(
+                "Register-ArgumentCompleter -Native -CommandName stacy -ScriptBlock {{\n    param($wordToComplete, $commandAst, $cursorPosition)\n    @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)\n    }}\n}}\n",
+                quoted.join(", ")
+            )
+        }
     }
 }
 
@@ -1334,6 +1342,7 @@ mod tests {
         let c12 = Cli::try_parse_from(["stacy", "--generate-completions", "zsh"]).unwrap();
         assert!(matches!(c12.generate_completions, Some(CompletionShell::Zsh)));
         assert!(!render_completions(CompletionShell::Zsh).is_empty());
+        assert!(render_completions(CompletionShell::Powershell).contains("Register-ArgumentCompleter"));
 
         let c13 = Cli::try_parse_from(["stacy", "--generate-man"]).unwrap();
         assert!(c13.generate_man);

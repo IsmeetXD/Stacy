@@ -146,6 +146,8 @@ async fn test_speed_limit_and_rate_limiter() {
 
     let limiter = RateLimiter::unlimited();
     limiter.acquire(1024 * 1024).await;
+    limiter.set_rate(64 * 1024);
+    assert_eq!(limiter.bytes_per_sec(), 64 * 1024);
 }
 
 #[test]

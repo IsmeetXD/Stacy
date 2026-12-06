@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (GNU)
+            os: ubuntu-24.04
+            cross_target: ""
+          - name: Linux ARM64 (GNU)
+            os: ubuntu-24.04-arm
+            cross_target: ""
+          - name: macOS Apple Silicon + Intel check
+            os: macos-latest
+            cross_target: x86_64-apple-darwin
+          - name: Windows x64 + ARM64 check
+            os: windows-latest
+            cross_target: aarch64-pc-windows-msvc
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.cross_target }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Cross-check secondary architecture
+        if: matrix.cross_target != ''
+        continue-on-error: ${{ matrix.cross_target == 'aarch64-pc-windows-msvc' }}
+        run: cargo check --workspace --locked --target ${{ matrix.cross_target }}

@@ -382,12 +382,47 @@ pub fn decode_ut_metadata_msg(payload: &[u8]) -> Result<UtMetadataMsg> {
     }
 }
 
+pub fn encode_ut_pex_added(peer_ext_id: u8, peers: &[SocketAddr]) -> PeerMessage {
+    let mut added = Vec::new();
+    let mut added_f = Vec::new();
+    let mut added6 = Vec::new();
+    let mut added6_f = Vec::new();
+    for addr in peers.iter().take(50) {
+        match addr {
+            SocketAddr::V4(v4) => {
+                added.extend_from_slice(&v4.ip().octets());
+                added.extend_from_slice(&v4.port().to_be_bytes());
+                added_f.push(0);
+            }
+            SocketAddr::V6(v6) => {
+                added6.extend_from_slice(&v6.ip().octets());
+                added6.extend_from_slice(&v6.port().to_be_bytes());
+                added6_f.push(0);
+            }
+        }
+    }
+    let mut d = BTreeMap::new();
+    d.insert(b"added".to_vec(), BVal::Bytes(added));
+    d.insert(b"added.f".to_vec(), BVal::Bytes(added_f));
+    if !added6.is_empty() {
+        d.insert(b"added6".to_vec(), BVal::Bytes(added6));
+        d.insert(b"added6.f".to_vec(), BVal::Bytes(added6_f));
+    }
+    PeerMessage::Extended {
+        ext_id: peer_ext_id,
+        payload: BVal::Dict(d).encode(),
+    }
+}
+
 pub fn decode_ut_pex_added(payload: &[u8]) -> Vec<SocketAddr> {
     let mut peers = Vec::new();
-    if let Ok(root) = decode(payload)
-        && let Some(added) = root.dict_get(b"added").and_then(|v| v.as_bytes())
-    {
-        parse_compact_peers_v4(added, &mut peers);
+    if let Ok(root) = decode(payload) {
+        if let Some(added) = root.dict_get(b"added").and_then(|v| v.as_bytes()) {
+            parse_compact_peers_v4(added, &mut peers);
+        }
+        if let Some(added6) = root.dict_get(b"added6").and_then(|v| v.as_bytes()) {
+            crate::tracker::parse_compact_peers_v6(added6, &mut peers);
+        }
     }
     peers
 }

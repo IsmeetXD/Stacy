@@ -242,5 +242,9 @@ fn dht_cache_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("stacy").join("dht.json"));
     }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+        return Some(PathBuf::from(local).join("stacy").join("dht.json"));
+    }
     home_dir().map(|h| h.join(".cache").join("stacy").join("dht.json"))
 }

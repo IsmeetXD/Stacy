@@ -7,9 +7,9 @@ use stacy_bt::bencode::BVal;
 use stacy_bt::lpd::{format_lpd_announce, parse_lpd_announce};
 use stacy_bt::mse::{negotiate_inbound_mse, negotiate_outbound_mse};
 use stacy_bt::wire::{
-    Handshake, PeerMessage, decode_ext_handshake, decode_ut_metadata_msg, encode_bitfield,
-    encode_ext_handshake, encode_ut_metadata_data, read_handshake, read_message, write_handshake,
-    write_message,
+    Handshake, PeerMessage, decode_ext_handshake, decode_ut_metadata_msg, decode_ut_pex_added,
+    encode_bitfield, encode_ext_handshake, encode_ut_metadata_data, encode_ut_pex_added,
+    read_handshake, read_message, write_handshake, write_message,
 };
 use stacy_bt::{MagnetLink, TorrentMeta, announce_tracker, download_magnet, download_torrent, TrackerEvent};
 use stacy_core::{BtEncryptionMode, ProgressHandle, TransferOptions, sha1_raw};
@@ -410,4 +410,21 @@ fn test_bencode_rejects_excessive_nesting_depth() {
     deeply_nested.extend(vec![b'e'; 200]);
     let err = stacy_bt::decode(&deeply_nested).unwrap_err();
     assert!(err.to_string().contains("depth"));
+}
+
+#[test]
+fn test_ut_pex_roundtrip_v4_and_v6() {
+    let addrs: Vec<SocketAddr> = vec![
+        "203.0.113.10:6881".parse().unwrap(),
+        "[2001:db8::1]:51413".parse().unwrap(),
+    ];
+    let msg = encode_ut_pex_added(2, &addrs);
+    match msg {
+        PeerMessage::Extended { ext_id, payload } => {
+            assert_eq!(ext_id, 2);
+            let decoded = decode_ut_pex_added(&payload);
+            assert_eq!(decoded, addrs);
+        }
+        _ => panic!("expected Extended message"),
+    }
 }

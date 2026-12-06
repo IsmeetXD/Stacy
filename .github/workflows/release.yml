@@ -43,8 +43,14 @@ jobs:
             os: windows-latest
             archive: stacy-x86_64-pc-windows-msvc.zip
             musl: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: stacy-aarch64-pc-windows-msvc.zip
+            musl: false
+            experimental: true
 
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
 
     steps:
       - uses: actions/checkout@v4
@@ -101,9 +107,134 @@ jobs:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
 
+  package-linux:
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'cancelled')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg rpm
+
+      - name: Download static Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+          pattern: stacy-*-unknown-linux-musl.tar.gz
+          merge-multiple: true
+
+      - name: Build .deb and .rpm packages
+        run: |
+          set -euo pipefail
+          VERSION="$(grep '^version' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$VERSION" ]; then
+            VERSION="0.1.4"
+          fi
+          mkdir -p pkg-out gen-docs
+
+          tar -xzf raw-artifacts/stacy-x86_64-unknown-linux-musl.tar.gz -C gen-docs
+          chmod +x gen-docs/stacy
+          ./gen-docs/stacy --generate-man > gen-docs/stacy.1
+          ./gen-docs/stacy --generate-completions bash > gen-docs/stacy.bash
+          ./gen-docs/stacy --generate-completions zsh > gen-docs/_stacy
+          ./gen-docs/stacy --generate-completions fish > gen-docs/stacy.fish
+
+          build_deb() {
+            local rust_arch="$1"
+            local deb_arch="$2"
+            local tarball="raw-artifacts/stacy-${rust_arch}-unknown-linux-musl.tar.gz"
+            [ -f "$tarball" ] || return 0
+            local root="deb-${deb_arch}"
+            mkdir -p "${root}/DEBIAN" \
+                     "${root}/usr/bin" \
+                     "${root}/usr/share/man/man1" \
+                     "${root}/usr/share/bash-completion/completions" \
+                     "${root}/usr/share/zsh/vendor-completions" \
+                     "${root}/usr/share/fish/vendor_completions.d" \
+                     "${root}/usr/share/doc/stacy"
+            tar -xzf "$tarball" -C "${root}/usr/bin"
+            chmod 0755 "${root}/usr/bin/stacy"
+            gzip -n -c gen-docs/stacy.1 > "${root}/usr/share/man/man1/stacy.1.gz"
+            cp gen-docs/stacy.bash "${root}/usr/share/bash-completion/completions/stacy"
+            cp gen-docs/_stacy "${root}/usr/share/zsh/vendor-completions/_stacy"
+            cp gen-docs/stacy.fish "${root}/usr/share/fish/vendor_completions.d/stacy.fish"
+            cp LICENSE-MIT LICENSE-APACHE README.md "${root}/usr/share/doc/stacy/"
+            cat > "${root}/DEBIAN/control" <<EOF
+          Package: stacy
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${deb_arch}
+          Maintainer: Stacy Contributors <https://github.com/IsmeetXD/Stacy>
+          Description: Fast, memory-safe multi-protocol CLI downloader and JSON-RPC 2.0 daemon
+           Unified segmented downloader for HTTP(S), FTP/FTPS, SFTP, BitTorrent, and Metalink.
+          EOF
+            dpkg-deb --build --root-owner-group "${root}" "pkg-out/stacy_${VERSION}_${deb_arch}.deb"
+          }
+
+          build_rpm() {
+            local rust_arch="$1"
+            local rpm_arch="$2"
+            local tarball="raw-artifacts/stacy-${rust_arch}-unknown-linux-musl.tar.gz"
+            [ -f "$tarball" ] || return 0
+            local topdir="${PWD}/rpmbuild-${rpm_arch}"
+            mkdir -p "${topdir}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            tar -xzf "$tarball" -C "${topdir}/SOURCES"
+            cp gen-docs/stacy.1 gen-docs/stacy.bash gen-docs/_stacy gen-docs/stacy.fish "${topdir}/SOURCES/"
+            cp LICENSE-MIT LICENSE-APACHE README.md "${topdir}/SOURCES/"
+            cat > "${topdir}/SPECS/stacy.spec" <<EOF
+          %global debug_package %{nil}
+          Name:           stacy
+          Version:        ${VERSION}
+          Release:        1
+          Summary:        Fast, memory-safe multi-protocol CLI downloader and JSON-RPC 2.0 daemon
+          License:        MIT OR Apache-2.0
+          URL:            https://github.com/IsmeetXD/Stacy
+          AutoReqProv:    no
+
+          %description
+          Unified segmented downloader and JSON-RPC 2.0 daemon for HTTP(S), FTP/FTPS, SFTP, BitTorrent, and Metalink.
+
+          %install
+          mkdir -p %{buildroot}%{_bindir}
+          mkdir -p %{buildroot}%{_mandir}/man1
+          mkdir -p %{buildroot}%{_datadir}/bash-completion/completions
+          mkdir -p %{buildroot}%{_datadir}/zsh/site-functions
+          mkdir -p %{buildroot}%{_datadir}/fish/vendor_completions.d
+          install -m 0755 %{_sourcedir}/stacy %{buildroot}%{_bindir}/stacy
+          install -m 0644 %{_sourcedir}/stacy.1 %{buildroot}%{_mandir}/man1/stacy.1
+          install -m 0644 %{_sourcedir}/stacy.bash %{buildroot}%{_datadir}/bash-completion/completions/stacy
+          install -m 0644 %{_sourcedir}/_stacy %{buildroot}%{_datadir}/zsh/site-functions/_stacy
+          install -m 0644 %{_sourcedir}/stacy.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/stacy.fish
+
+          %files
+          %license LICENSE-MIT LICENSE-APACHE
+          %doc README.md
+          %{_bindir}/stacy
+          %{_mandir}/man1/stacy.1*
+          %{_datadir}/bash-completion/completions/stacy
+          %{_datadir}/zsh/site-functions/_stacy
+          %{_datadir}/fish/vendor_completions.d/stacy.fish
+          EOF
+            cp LICENSE-MIT LICENSE-APACHE README.md "${topdir}/BUILD/" || true
+            rpmbuild --define "_topdir ${topdir}" --define "_sourcedir ${topdir}/SOURCES" --define "_builddir ${topdir}/BUILD" --target "${rpm_arch}" -bb "${topdir}/SPECS/stacy.spec"
+            cp "${topdir}/RPMS/${rpm_arch}/stacy-${VERSION}-1.${rpm_arch}.rpm" "pkg-out/"
+          }
+
+          build_deb x86_64 amd64
+          build_deb aarch64 arm64
+          build_rpm x86_64 x86_64
+          build_rpm aarch64 aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: pkg-out/*
+
   publish:
     if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.build.result == 'cancelled')
-    needs: build
+    needs: [build, package-linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

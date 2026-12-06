@@ -11,9 +11,8 @@ use russh::keys::known_hosts::check_known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh_sftp::client::SftpSession;
 use stacy_core::{
-    DiskBackend, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result, StacyError,
-    TransferOptions, filename_from_url, home_dir, lookup_default_netrc, lookup_netrc_file,
-    sanitize_filename,
+    DiskBackend, PieceLayout, PieceStore, ProgressHandle, Result, StacyError, TransferOptions,
+    filename_from_url, home_dir, lookup_default_netrc, lookup_netrc_file, sanitize_filename,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use url::Url;
@@ -160,7 +159,10 @@ pub async fn download_sftp(
         } else {
             1
         };
-        let limiter = RateLimiter::new(options.max_download_limit);
+        let limiter = progress.dl_limiter();
+        if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
+            limiter.set_rate(options.max_download_limit);
+        }
 
         if workers == 1 {
             let mut remote_file = sftp
@@ -174,6 +176,7 @@ pub async fn download_sftp(
             while let Some((idx, offset, len)) = store.claim_next_missing() {
                 if progress.is_cancelled() {
                     store.mark_missing(idx);
+                    let _ = disk.flush();
                     let _ = store.save_state(&control_path);
                     progress.set_connections(0);
                     return Err(StacyError::Cancelled);
@@ -427,7 +430,8 @@ async fn try_key_auth(
     user: &str,
     path: &std::path::Path,
 ) -> Result<bool> {
-    let Ok(key) = load_secret_key(path, None) else {
+    let passphrase = std::env::var("STACY_SSH_PASSPHRASE").ok();
+    let Ok(key) = load_secret_key(path, passphrase.as_deref()) else {
         return Ok(false);
     };
     let hash_alg = session

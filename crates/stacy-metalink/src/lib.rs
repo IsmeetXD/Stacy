@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use stacy_bt::{TorrentMeta, download_torrent};
 use stacy_core::{
-    DiskBackend, FileSpan, FollowTorrentMode, PieceLayout, PieceStore, ProgressHandle, RateLimiter,
-    Result, StacyError, TransferOptions, sanitize_relative_path,
+    DiskBackend, FileSpan, FollowTorrentMode, PieceLayout, PieceStore, ProgressHandle, Result,
+    StacyError, TransferOptions, sanitize_relative_path,
 };
 use stacy_ftp::{download_ftp, download_ftp_range};
 use stacy_http::{build_client, download_http, download_range, download_to_memory};
@@ -164,7 +164,10 @@ async fn download_chunked_mirrors(
     }
 
     let client = build_client(&options.into())?;
-    let limiter = RateLimiter::new(options.max_download_limit);
+    let limiter = progress.dl_limiter();
+    if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
+        limiter.set_rate(options.max_download_limit);
+    }
     let store = Arc::new(Mutex::new(store));
     let workers = options.split.min(mirrors.len().max(1) * 2).max(1);
     progress.set_connections(workers);

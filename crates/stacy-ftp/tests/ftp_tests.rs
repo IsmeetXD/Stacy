@@ -108,5 +108,17 @@ async fn test_ftp_download_resume_and_range() {
     let slice = download_ftp_range(&url, 1024, 4096, &opts).await.unwrap();
     assert_eq!(slice, payload[1024..5120]);
 
+    // Exercise multi-connection segmented FTP download into fresh output path.
+    let seg_url = Url::parse(&format!("ftp://alice:secret@{addr}/pub/seg_blob.bin")).unwrap();
+    let mut seg_opts = TransferOptions::default();
+    seg_opts.dir = dir.clone();
+    seg_opts.split = 4;
+    seg_opts.max_connection_per_server = 4;
+    seg_opts.min_split_size = 16 * 1024;
+    let (_tx2, rx2) = watch::channel(false);
+    let progress2 = ProgressHandle::new(rx2);
+    let out_seg = download_ftp(&seg_url, &seg_opts, &progress2).await.unwrap();
+    assert_eq!(std::fs::read(&out_seg).unwrap(), payload);
+
     let _ = std::fs::remove_dir_all(dir);
 }

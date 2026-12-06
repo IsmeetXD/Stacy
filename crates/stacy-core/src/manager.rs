@@ -9,6 +9,7 @@ use tokio::sync::{Notify, Semaphore, broadcast, watch};
 
 use crate::config::{GlobalStats, JobSnapshot, JobSpec, JobStatus, RpcEvent, TransferOptions};
 use crate::error::{Result, StacyError};
+use crate::rate_limit::RateLimiter;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -17,6 +18,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct ProgressHandle {
     inner: Arc<RwLock<ProgressInner>>,
     cancel_rx: watch::Receiver<bool>,
+    dl_limiter: RateLimiter,
+    ul_limiter: RateLimiter,
 }
 
 struct ProgressInner {
@@ -36,6 +39,10 @@ struct ProgressInner {
 
 impl ProgressHandle {
     pub fn new(cancel_rx: watch::Receiver<bool>) -> Self {
+        Self::with_limits(cancel_rx, 0, 0)
+    }
+
+    pub fn with_limits(cancel_rx: watch::Receiver<bool>, max_dl: u64, max_ul: u64) -> Self {
         Self {
             inner: Arc::new(RwLock::new(ProgressInner {
                 total_length: 0,
@@ -52,7 +59,17 @@ impl ProgressHandle {
                 ul_speed: 0,
             })),
             cancel_rx,
+            dl_limiter: RateLimiter::new(max_dl),
+            ul_limiter: RateLimiter::new(max_ul),
         }
+    }
+
+    pub fn dl_limiter(&self) -> RateLimiter {
+        self.dl_limiter.clone()
+    }
+
+    pub fn ul_limiter(&self) -> RateLimiter {
+        self.ul_limiter.clone()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -225,7 +242,11 @@ impl JobManager {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let gid = format!("{id:016x}");
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let progress = ProgressHandle::new(cancel_rx);
+        let progress = ProgressHandle::with_limits(
+            cancel_rx,
+            options.max_download_limit,
+            options.max_upload_limit,
+        );
 
         {
             let mut jobs = self.jobs.write().expect("jobs lock");
@@ -349,7 +370,11 @@ impl JobManager {
             let (cancel_tx, cancel_rx) = watch::channel(false);
             job.generation += 1;
             job.cancel_tx = cancel_tx;
-            job.progress = ProgressHandle::new(cancel_rx);
+            job.progress = ProgressHandle::with_limits(
+                cancel_rx,
+                job.options.max_download_limit,
+                job.options.max_upload_limit,
+            );
             job.status = JobStatus::Waiting;
             job.error_message = None;
             (
@@ -437,9 +462,11 @@ impl JobManager {
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
         if let Some(dl) = max_download_limit {
             job.options.max_download_limit = dl;
+            job.progress.dl_limiter().set_rate(dl);
         }
         if let Some(ul) = max_upload_limit {
             job.options.max_upload_limit = ul;
+            job.progress.ul_limiter().set_rate(ul);
         }
         Ok(())
     }
