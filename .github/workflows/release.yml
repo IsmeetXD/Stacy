@@ -104,7 +104,7 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/stacy.exe dist/
           Compress-Archive -Path dist/stacy.exe -DestinationPath ${{ matrix.archive }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
@@ -229,7 +229,7 @@ jobs:
           build_rpm x86_64 x86_64
           build_rpm aarch64 aarch64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: stacy-linux-packages
           path: pkg-out/*
@@ -253,7 +253,7 @@ jobs:
             strip dist/stacy || true
             tar -czf stacy-x86_64-unknown-freebsd.tar.gz -C dist stacy
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: stacy-x86_64-unknown-freebsd.tar.gz
           path: stacy-x86_64-unknown-freebsd.tar.gz
