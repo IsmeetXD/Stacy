@@ -1,6 +1,6 @@
 # Maintainer: Stacy Contributors <https://github.com/IsmeetXD/Stacy>
 pkgname=stacy
-pkgver=0.1.6
+pkgver=0.0.1
 pkgrel=1
 pkgdesc="Fast, memory-safe multi-protocol CLI downloader and JSON-RPC 2.0 daemon"
 arch=('x86_64' 'aarch64')

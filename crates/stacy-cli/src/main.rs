@@ -1268,7 +1268,7 @@ fn render_completions(shell: CompletionShell) -> String {
 
 fn render_man_page() -> String {
     let cmd = Cli::command();
-    let version = cmd.get_version().unwrap_or("0.1.0");
+    let version = cmd.get_version().unwrap_or("0.0.1");
     let mut out = format!(
         ".TH STACY 1 \"2026\" \"stacy {version}\" \"User Commands\"\n.SH NAME\nstacy \\- fast, memory-safe CLI & RPC download utility\n.SH SYNOPSIS\n.B stacy\n[\\fIOPTIONS\\fR] [\\fITARGET\\fR...]\n.SH DESCRIPTION\nUnified segmented downloader and JSON-RPC 2.0 daemon for HTTP(S), FTP(S), SFTP, BitTorrent, and Metalink.\n.SH OPTIONS\n"
     );

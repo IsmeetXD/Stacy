@@ -131,7 +131,7 @@ jobs:
           set -euo pipefail
           VERSION="$(grep '^version' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$VERSION" ]; then
-            VERSION="0.1.6"
+            VERSION="0.0.1"
           fi
           mkdir -p pkg-out gen-docs
 

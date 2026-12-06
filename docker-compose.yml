@@ -1,7 +1,7 @@
 services:
   stacy:
     build: .
-    image: ghcr.io/ismeetxd/stacy:0.1.6
+    image: ghcr.io/ismeetxd/stacy:0.0.1
     container_name: stacy
     restart: unless-stopped
     user: "1000:1000" # match your host UID/GID so downloaded files have clean ownership

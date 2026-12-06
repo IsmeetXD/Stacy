@@ -82,16 +82,16 @@ brew install --build-from-source packaging/homebrew/stacy.rb
 
 ```sh
 # Replace VERSION and ARCH (amd64 or arm64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.6_amd64.deb"
-sudo apt install ./stacy_0.1.6_amd64.deb
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.0.1_amd64.deb"
+sudo apt install ./stacy_0.0.1_amd64.deb
 ```
 
 - **Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (`.rpm`, `x86_64` & `aarch64`):**
 
 ```sh
 # Replace VERSION and ARCH (x86_64 or aarch64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.6-1.x86_64.rpm"
-sudo dnf install ./stacy-0.1.6-1.x86_64.rpm
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.0.1-1.x86_64.rpm"
+sudo dnf install ./stacy-0.0.1-1.x86_64.rpm
 ```
 
 - **Arch Linux (`x86_64` & `aarch64`):**
