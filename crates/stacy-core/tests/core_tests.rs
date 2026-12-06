@@ -94,9 +94,18 @@ fn test_piece_store_disk_and_resume() {
         total_length: 12,
         piece_length: 4,
         piece_hashes: vec![
-            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"0123")),
-            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"4567")),
-            Checksum::new(HashAlgorithm::Sha1, hash_bytes(HashAlgorithm::Sha1, b"89ab")),
+            Checksum::new(
+                HashAlgorithm::Sha1,
+                hash_bytes(HashAlgorithm::Sha1, b"0123"),
+            ),
+            Checksum::new(
+                HashAlgorithm::Sha1,
+                hash_bytes(HashAlgorithm::Sha1, b"4567"),
+            ),
+            Checksum::new(
+                HashAlgorithm::Sha1,
+                hash_bytes(HashAlgorithm::Sha1, b"89ab"),
+            ),
         ],
         files: spans.clone(),
     };

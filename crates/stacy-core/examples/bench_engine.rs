@@ -42,7 +42,8 @@ fn main() {
         offset: 0,
         selected: true,
     }];
-    let cached = DiskBackend::new_with_cache(&dir, &spans_cached, 4, false, 4 * 1024 * 1024).unwrap();
+    let cached =
+        DiskBackend::new_with_cache(&dir, &spans_cached, 4, false, 4 * 1024 * 1024).unwrap();
     cached.prepare(AllocationMode::Trunc, true, false).unwrap();
     let t1 = Instant::now();
     for i in 0..(total_bytes / piece_len) {

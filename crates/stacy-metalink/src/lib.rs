@@ -54,8 +54,7 @@ async fn download_metalink_file(
     if let (Some(total_len), Some(pieces)) = (file.size, file.pieces.as_ref())
         && !ranked_urls.is_empty()
         && total_len > 0
-    {
-        if download_chunked_mirrors(
+        && download_chunked_mirrors(
             &rel_path,
             total_len,
             pieces,
@@ -65,12 +64,11 @@ async fn download_metalink_file(
         )
         .await
         .is_ok()
-        {
-            if let Some(strongest) = file.hashes.first() {
-                strongest.verify_file(&out_path).await?;
-            }
-            return Ok(());
+    {
+        if let Some(strongest) = file.hashes.first() {
+            strongest.verify_file(&out_path).await?;
         }
+        return Ok(());
     }
 
     // Try ranked mirrors sequentially with full-file fallback + hash verification.
@@ -87,8 +85,12 @@ async fn download_metalink_file(
             "http" | "https" => download_http(&[parsed], &file_opts, progress, false)
                 .await
                 .map(|_| ()),
-            "ftp" | "ftps" => download_ftp(&parsed, &file_opts, progress).await.map(|_| ()),
-            "sftp" => download_sftp(&parsed, &file_opts, progress).await.map(|_| ()),
+            "ftp" | "ftps" => download_ftp(&parsed, &file_opts, progress)
+                .await
+                .map(|_| ()),
+            "sftp" => download_sftp(&parsed, &file_opts, progress)
+                .await
+                .map(|_| ()),
             _ => continue,
         };
 
@@ -272,13 +274,13 @@ async fn download_chunked_mirrors(
 fn rank_urls(urls: &[MetalinkUrl], options: &TransferOptions) -> Vec<MetalinkUrl> {
     let mut ranked = urls.to_vec();
     ranked.sort_by_key(|u| {
-        let loc_penalty = if options.metalink_location.is_empty() {
-            0
-        } else if u
-            .location
-            .as_ref()
-            .is_some_and(|l| options.metalink_location.iter().any(|pref| pref.eq_ignore_ascii_case(l)))
-        {
+        let loc_penalty = if options.metalink_location.is_empty()
+            || u.location.as_ref().is_some_and(|l| {
+                options
+                    .metalink_location
+                    .iter()
+                    .any(|pref| pref.eq_ignore_ascii_case(l))
+            }) {
             0
         } else {
             10000
@@ -296,7 +298,10 @@ fn rank_urls(urls: &[MetalinkUrl], options: &TransferOptions) -> Vec<MetalinkUrl
             0
         };
         let os_penalty = if let Some(ref pref_os) = options.metalink_os {
-            if u.os.as_ref().is_some_and(|o| o.eq_ignore_ascii_case(pref_os)) {
+            if u.os
+                .as_ref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(pref_os))
+            {
                 0
             } else if u.os.is_some() {
                 4000

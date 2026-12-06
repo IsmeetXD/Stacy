@@ -13,9 +13,7 @@ impl MagnetLink {
     pub fn parse(raw: &str) -> Result<Self> {
         let url = Url::parse(raw)?;
         if !url.scheme().eq_ignore_ascii_case("magnet") {
-            return Err(StacyError::Protocol(format!(
-                "Not a magnet URI: {raw}"
-            )));
+            return Err(StacyError::Protocol(format!("Not a magnet URI: {raw}")));
         }
 
         let mut info_hash: Option<[u8; 20]> = None;
@@ -40,10 +38,8 @@ impl MagnetLink {
                         trackers.push(v.into_owned());
                     }
                 }
-                "ws" => {
-                    if !v.is_empty() {
-                        web_seeds.push(v.into_owned());
-                    }
+                "ws" if !v.is_empty() => {
+                    web_seeds.push(v.into_owned());
                 }
                 _ => {}
             }

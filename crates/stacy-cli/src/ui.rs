@@ -13,31 +13,59 @@ fn colors_enabled() -> bool {
 }
 
 fn c_violet(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;38;5;141m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;38;5;141m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_cyan(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;38;5;51m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;38;5;51m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_mint(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;38;5;85m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;38;5;85m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_amber(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;38;5;221m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;38;5;221m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_coral(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;38;5;203m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;38;5;203m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_muted(s: &str, color: bool) -> String {
-    if color { format!("\x1b[38;5;244m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[38;5;244m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 fn c_bright(s: &str, color: bool) -> String {
-    if color { format!("\x1b[1;97m{s}\x1b[0m") } else { s.to_string() }
+    if color {
+        format!("\x1b[1;97m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -175,7 +203,10 @@ pub fn render_transfer_header(options: &TransferOptions, job_count: usize, color
         format!("alloc {alloc_str}"),
     ];
     if options.disk_cache_bytes > 0 {
-        meta_parts.push(format!("cache {}", format_bytes(options.disk_cache_bytes as u64)));
+        meta_parts.push(format!(
+            "cache {}",
+            format_bytes(options.disk_cache_bytes as u64)
+        ));
     }
     if let Some(ref cs) = options.checksum {
         meta_parts.push(format!("{}", cs.algorithm));
@@ -190,7 +221,11 @@ pub fn render_transfer_header(options: &TransferOptions, job_count: usize, color
     out.push('\n');
     out.push_str(&box_line(title_plain.chars().count(), &title_styled, color));
     out.push('\n');
-    out.push_str(&box_line(meta_plain_clipped.chars().count(), &meta_styled, color));
+    out.push_str(&box_line(
+        meta_plain_clipped.chars().count(),
+        &meta_styled,
+        color,
+    ));
     out.push('\n');
     out.push_str(&box_bottom(color));
     out
@@ -247,7 +282,11 @@ pub fn render_transfer_summary(
 
         let path_disp = truncate_middle(full_path, BOX_WIDTH - 15);
         let path_plain = format!("  Path:    {path_disp}");
-        let path_styled = format!("  {}  {}", c_muted("Path:  ", color), c_cyan(&path_disp, color));
+        let path_styled = format!(
+            "  {}  {}",
+            c_muted("Path:  ", color),
+            c_cyan(&path_disp, color)
+        );
         out.push_str(&box_line(path_plain.chars().count(), &path_styled, color));
         out.push('\n');
 
@@ -256,8 +295,9 @@ pub fn render_transfer_summary(
         let avg_bps = ((snap.completed_length as f64) / secs) as u64;
         let avg_str = format_rate(avg_bps);
         let time_str = format_duration(elapsed);
-        let stats_plain =
-            format!("  Size:    {size_human} ({size_exact} B)  •  Avg: {avg_str}  •  Time: {time_str}");
+        let stats_plain = format!(
+            "  Size:    {size_human} ({size_exact} B)  •  Avg: {avg_str}  •  Time: {time_str}"
+        );
         let stats_styled = format!(
             "  {}  {} ({} B)  {}  {} {}  {}  {} {}",
             c_muted("Size:  ", color),
@@ -295,7 +335,11 @@ pub fn render_transfer_summary(
         } else {
             c_muted(&detail_clipped, color)
         };
-        out.push_str(&box_line(detail_clipped.chars().count(), &detail_styled, color));
+        out.push_str(&box_line(
+            detail_clipped.chars().count(),
+            &detail_styled,
+            color,
+        ));
         out.push('\n');
     }
 
@@ -317,7 +361,11 @@ pub fn render_transfer_summary(
     let sep = c_muted(&"─".repeat(BOX_WIDTH - 4), color);
     out.push_str(&box_line(BOX_WIDTH - 4, &sep, color));
     out.push('\n');
-    out.push_str(&box_line(footer_clipped.chars().count(), &footer_styled, color));
+    out.push_str(&box_line(
+        footer_clipped.chars().count(),
+        &footer_styled,
+        color,
+    ));
     out.push('\n');
     out.push_str(&box_bottom(color));
     out
@@ -349,7 +397,9 @@ pub async fn wait_with_progress(
 
     let done_mark = c_mint("✓", color);
     let done_tpl = if color {
-        format!("  {done_mark} {{prefix}} {{bar:26.85/238}} {{percent:>3}}%  {{bytes:>10}}/{{total_bytes:<10}}  {{bytes_per_sec:>11}}  {{elapsed:<4}}  {{msg}}")
+        format!(
+            "  {done_mark} {{prefix}} {{bar:26.85/238}} {{percent:>3}}%  {{bytes:>10}}/{{total_bytes:<10}}  {{bytes_per_sec:>11}}  {{elapsed:<4}}  {{msg}}"
+        )
     } else {
         "  ✓ {prefix} {bar:26} {percent:>3}%  {bytes:>10}/{total_bytes:<10}  {bytes_per_sec:>11}  {elapsed:<4}  {msg}".to_string()
     };
@@ -359,9 +409,12 @@ pub async fn wait_with_progress(
 
     let err_mark = c_coral("✗", color);
     let err_tpl = if color {
-        format!("  {err_mark} {{prefix}} {{bar:26.203/238}} {{percent:>3}}%  {{bytes:>10}}/{{total_bytes:<10}}  {{elapsed:<4}}  {{msg}}")
+        format!(
+            "  {err_mark} {{prefix}} {{bar:26.203/238}} {{percent:>3}}%  {{bytes:>10}}/{{total_bytes:<10}}  {{elapsed:<4}}  {{msg}}"
+        )
     } else {
-        "  ✗ {prefix} {bar:26} {percent:>3}%  {bytes:>10}/{total_bytes:<10}  {elapsed:<4}  {msg}".to_string()
+        "  ✗ {prefix} {bar:26} {percent:>3}%  {bytes:>10}/{total_bytes:<10}  {elapsed:<4}  {msg}"
+            .to_string()
     };
     let err_style = ProgressStyle::with_template(&err_tpl)
         .unwrap()
@@ -419,7 +472,10 @@ pub async fn wait_with_progress(
                 JobStatus::Removed => msg_parts.push(c_muted("removed", color)),
             }
             if snap.upload_speed > 0 {
-                msg_parts.push(c_cyan(&format!("↑ {}", format_rate(snap.upload_speed)), color));
+                msg_parts.push(c_cyan(
+                    &format!("↑ {}", format_rate(snap.upload_speed)),
+                    color,
+                ));
             }
             if let Some(ref ih) = snap.info_hash {
                 msg_parts.push(c_muted(&format!("ih:{}", &ih[..8.min(ih.len())]), color));
@@ -473,7 +529,11 @@ mod tests {
         let opts = TransferOptions::default();
         let hdr = render_transfer_header(&opts, 2, true);
         for line in hdr.lines() {
-            assert_eq!(strip_ansi(line).chars().count(), BOX_WIDTH, "bad line: {line}");
+            assert_eq!(
+                strip_ansi(line).chars().count(),
+                BOX_WIDTH,
+                "bad line: {line}"
+            );
         }
 
         let snap = JobSnapshot {
@@ -491,7 +551,11 @@ mod tests {
         };
         let summary = render_transfer_summary(&[snap], &opts, Duration::from_millis(1500), true);
         for line in summary.lines() {
-            assert_eq!(strip_ansi(line).chars().count(), BOX_WIDTH, "bad line: {line}");
+            assert_eq!(
+                strip_ansi(line).chars().count(),
+                BOX_WIDTH,
+                "bad line: {line}"
+            );
         }
     }
 }

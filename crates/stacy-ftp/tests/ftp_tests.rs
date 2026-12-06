@@ -91,10 +91,12 @@ async fn test_ftp_download_resume_and_range() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let url = Url::parse(&format!("ftp://alice:secret@{addr}/pub/blob.bin")).unwrap();
-    let mut opts = TransferOptions::default();
-    opts.dir = dir.clone();
-    opts.allow_overwrite = false;
-    opts.auto_continue = true;
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        allow_overwrite: false,
+        auto_continue: true,
+        ..Default::default()
+    };
 
     // Seed partial prefix to exercise FTP REST resume.
     std::fs::write(dir.join("blob.bin"), &payload[..32768]).unwrap();
@@ -110,11 +112,13 @@ async fn test_ftp_download_resume_and_range() {
 
     // Exercise multi-connection segmented FTP download into fresh output path.
     let seg_url = Url::parse(&format!("ftp://alice:secret@{addr}/pub/seg_blob.bin")).unwrap();
-    let mut seg_opts = TransferOptions::default();
-    seg_opts.dir = dir.clone();
-    seg_opts.split = 4;
-    seg_opts.max_connection_per_server = 4;
-    seg_opts.min_split_size = 16 * 1024;
+    let seg_opts = TransferOptions {
+        dir: dir.clone(),
+        split: 4,
+        max_connection_per_server: 4,
+        min_split_size: 16 * 1024,
+        ..Default::default()
+    };
     let (_tx2, rx2) = watch::channel(false);
     let progress2 = ProgressHandle::new(rx2);
     let out_seg = download_ftp(&seg_url, &seg_opts, &progress2).await.unwrap();

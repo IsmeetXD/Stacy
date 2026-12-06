@@ -1,7 +1,7 @@
 class Stacy < Formula
   desc "Fast, memory-safe multi-protocol CLI downloader and JSON-RPC 2.0 daemon"
   homepage "https://github.com/IsmeetXD/Stacy"
-  url "https://github.com/IsmeetXD/Stacy/archive/refs/tags/v0.1.5.tar.gz"
+  url "https://github.com/IsmeetXD/Stacy/archive/refs/tags/v0.1.6.tar.gz"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/IsmeetXD/Stacy.git", branch: "main"
 

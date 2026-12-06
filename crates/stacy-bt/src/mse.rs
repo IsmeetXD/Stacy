@@ -41,7 +41,8 @@ impl Rc4 {
             self.i = self.i.wrapping_add(1);
             self.j = self.j.wrapping_add(self.s[self.i as usize]);
             self.s.swap(self.i as usize, self.j as usize);
-            let k = self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
+            let k =
+                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
             *b ^= k;
         }
     }
@@ -51,8 +52,8 @@ pub enum PeerStream {
     Plain(TcpStream),
     Encrypted {
         stream: TcpStream,
-        enc: Rc4,
-        dec: Rc4,
+        enc: Box<Rc4>,
+        dec: Box<Rc4>,
     },
 }
 
@@ -237,7 +238,9 @@ pub async fn negotiate_outbound_mse(
         }
     }
     if !found {
-        return Err(StacyError::Protocol("MSE sync failed on responder VC".to_string()));
+        return Err(StacyError::Protocol(
+            "MSE sync failed on responder VC".to_string(),
+        ));
     }
     // Advance real dec past VC
     let mut vc_plain = [0u8; 8];
@@ -262,7 +265,11 @@ pub async fn negotiate_outbound_mse(
         dec.apply(&mut pad_d);
     }
 
-    Ok(PeerStream::Encrypted { stream, enc, dec })
+    Ok(PeerStream::Encrypted {
+        stream,
+        enc: Box::new(enc),
+        dec: Box::new(dec),
+    })
 }
 
 /// Performs an inbound BitTorrent MSE/PSE RC4 handshake.
@@ -349,5 +356,9 @@ pub async fn negotiate_inbound_mse(
     stream.write_all(&pe4).await?;
     stream.flush().await?;
 
-    Ok(PeerStream::Encrypted { stream, enc, dec })
+    Ok(PeerStream::Encrypted {
+        stream,
+        enc: Box::new(enc),
+        dec: Box::new(dec),
+    })
 }

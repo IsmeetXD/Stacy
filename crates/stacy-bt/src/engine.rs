@@ -210,7 +210,9 @@ async fn fetch_metadata_from_peer(
         }
     }
 
-    Err(StacyError::Protocol("Timed out fetching metadata".to_string()))
+    Err(StacyError::Protocol(
+        "Timed out fetching metadata".to_string(),
+    ))
 }
 
 struct SwarmState {
@@ -280,7 +282,13 @@ pub async fn download_torrent(
             .files
             .iter()
             .filter(|f| f.selected)
-            .map(|f| options.dir.join(&f.relative_path).to_string_lossy().to_string())
+            .map(|f| {
+                options
+                    .dir
+                    .join(&f.relative_path)
+                    .to_string_lossy()
+                    .to_string()
+            })
             .collect(),
     );
 
@@ -680,7 +688,16 @@ async fn run_peer_session(
     outbound: bool,
     pex_tx: Option<mpsc::Sender<SocketAddr>>,
 ) -> Result<()> {
-    let (info_hash, peer_id, bitfield_bytes, raw_info_len, mut have_rx, private_torrent, is_complete, is_empty) = {
+    let (
+        info_hash,
+        peer_id,
+        bitfield_bytes,
+        raw_info_len,
+        mut have_rx,
+        private_torrent,
+        is_complete,
+        is_empty,
+    ) = {
         let mut g = swarm.lock().await;
         g.active_peers += 1;
         g.progress.set_connections(g.active_peers);
@@ -1108,7 +1125,8 @@ async fn run_webseed_worker(
                     Url::parse(&format!("{trimmed}/{rel}"))?
                 };
 
-                let bytes = download_range(&client, &target_url, local_start, part_len, options).await?;
+                let bytes =
+                    download_range(&client, &target_url, local_start, part_len, options).await?;
                 dl_lim.acquire(bytes.len()).await;
                 buf.extend_from_slice(&bytes);
                 cur += part_len;
@@ -1122,7 +1140,12 @@ async fn run_webseed_worker(
 
         match fetch_res {
             Ok(data) if data.len() as u64 == len => {
-                let valid = swarm.lock().await.store.verify_piece_data(idx, &data).is_ok();
+                let valid = swarm
+                    .lock()
+                    .await
+                    .store
+                    .verify_piece_data(idx, &data)
+                    .is_ok();
                 if valid {
                     let disk = swarm.lock().await.disk.clone();
                     tokio::task::spawn_blocking(move || disk.write_at(off, &data))

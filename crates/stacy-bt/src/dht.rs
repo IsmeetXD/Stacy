@@ -91,13 +91,18 @@ impl DhtDiscovery {
         let sock_v6 = UdpSocket::bind("[::]:0").await.ok();
 
         let mut frontier: Vec<SocketAddr> = self.known_nodes.clone();
-        for (host, port) in extra_nodes
-            .iter()
-            .chain(DEFAULT_BOOTSTRAP_NODES.iter().map(|(h, p)| (h.to_string(), *p)).collect::<Vec<_>>().iter())
-        {
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host.as_str(), *port)))
-                    .await
+        for (host, port) in extra_nodes.iter().chain(
+            DEFAULT_BOOTSTRAP_NODES
+                .iter()
+                .map(|(h, p)| (h.to_string(), *p))
+                .collect::<Vec<_>>()
+                .iter(),
+        ) {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host((host.as_str(), *port)),
+            )
+            .await
             {
                 for addr in addrs {
                     if (addr.is_ipv4() || sock_v6.is_some()) && !frontier.contains(&addr) {
@@ -170,19 +175,21 @@ impl DhtDiscovery {
                                     }
                                 }
                             }
-                            if let Some(nodes_bytes) = r.dict_get(b"nodes").and_then(|v| v.as_bytes())
+                            if let Some(nodes_bytes) =
+                                r.dict_get(b"nodes").and_then(|v| v.as_bytes())
                             {
-                                for chunk in nodes_bytes.chunks_exact(26) {
-                                    let ip = Ipv4Addr::new(
-                                        chunk[20], chunk[21], chunk[22], chunk[23],
-                                    );
+                                for chunk in nodes_bytes.as_chunks::<26>().0 {
+                                    let ip =
+                                        Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
                                     let port = u16::from_be_bytes([chunk[24], chunk[25]]);
                                     if port > 0 {
                                         let sa = SocketAddr::new(IpAddr::V4(ip), port);
                                         if !queried.contains(&sa) && !frontier.contains(&sa) {
                                             frontier.push(sa);
                                         }
-                                        if !self.known_nodes.contains(&sa) && self.known_nodes.len() < 256 {
+                                        if !self.known_nodes.contains(&sa)
+                                            && self.known_nodes.len() < 256
+                                        {
                                             self.known_nodes.push(sa);
                                         }
                                     }
@@ -191,7 +198,7 @@ impl DhtDiscovery {
                             if let Some(nodes6_bytes) =
                                 r.dict_get(b"nodes6").and_then(|v| v.as_bytes())
                             {
-                                for chunk in nodes6_bytes.chunks_exact(38) {
+                                for chunk in nodes6_bytes.as_chunks::<38>().0 {
                                     let octets: [u8; 16] = chunk[20..36].try_into().unwrap();
                                     let ip = Ipv6Addr::from(octets);
                                     let port = u16::from_be_bytes([chunk[36], chunk[37]]);
@@ -200,7 +207,9 @@ impl DhtDiscovery {
                                         if !queried.contains(&sa) && !frontier.contains(&sa) {
                                             frontier.push(sa);
                                         }
-                                        if !self.known_nodes.contains(&sa) && self.known_nodes.len() < 256 {
+                                        if !self.known_nodes.contains(&sa)
+                                            && self.known_nodes.len() < 256
+                                        {
                                             self.known_nodes.push(sa);
                                         }
                                     }

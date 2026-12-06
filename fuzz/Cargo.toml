@@ -1,0 +1,36 @@
+[package]
+name = "stacy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+stacy-bt = { path = "../crates/stacy-bt" }
+stacy-core = { path = "../crates/stacy-core" }
+stacy-metalink = { path = "../crates/stacy-metalink" }
+
+[workspace]
+
+[[bin]]
+name = "fuzz_bencode"
+path = "fuzz_targets/fuzz_bencode.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_peer_wire"
+path = "fuzz_targets/fuzz_peer_wire.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_metalink"
+path = "fuzz_targets/fuzz_metalink.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_http_headers"
+path = "fuzz_targets/fuzz_http_headers.rs"
+doc = false

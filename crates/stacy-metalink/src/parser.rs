@@ -65,8 +65,9 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                 active_tag = local.clone();
                 match local.as_str() {
                     "file" => {
-                        let name = attr_str(&e, "name")
-                            .ok_or_else(|| StacyError::Metalink("<file> missing name attribute".to_string()))?;
+                        let name = attr_str(&e, "name").ok_or_else(|| {
+                            StacyError::Metalink("<file> missing name attribute".to_string())
+                        })?;
                         sanitize_relative_path(&name)?;
                         cur_file = Some(MetalinkFile {
                             name,
@@ -82,11 +83,13 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                         cur_pieces_len = attr_str(&e, "length")
                             .and_then(|s| s.parse::<u64>().ok())
                             .unwrap_or(0);
-                        cur_pieces_algo = attr_str(&e, "type").and_then(|t| HashAlgorithm::from_name(&t));
+                        cur_pieces_algo =
+                            attr_str(&e, "type").and_then(|t| HashAlgorithm::from_name(&t));
                         cur_pieces_hashes.clear();
                     }
                     "hash" => {
-                        cur_hash_algo = attr_str(&e, "type").and_then(|t| HashAlgorithm::from_name(&t));
+                        cur_hash_algo =
+                            attr_str(&e, "type").and_then(|t| HashAlgorithm::from_name(&t));
                     }
                     "url" => {
                         let location = attr_str(&e, "location").map(|s| s.to_ascii_lowercase());
@@ -112,7 +115,9 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                         });
                     }
                     "metaurl" => {
-                        let media_type = attr_str(&e, "mediatype").unwrap_or_default().to_ascii_lowercase();
+                        let media_type = attr_str(&e, "mediatype")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
                         let priority = attr_str(&e, "priority")
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(100);
@@ -166,7 +171,9 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                     "file" => {
                         if let Some(mut f) = cur_file.take() {
                             f.hashes.sort_by(|a, b| {
-                                b.algorithm.strength_rank().cmp(&a.algorithm.strength_rank())
+                                b.algorithm
+                                    .strength_rank()
+                                    .cmp(&a.algorithm.strength_rank())
                             });
                             files.push(f);
                         }

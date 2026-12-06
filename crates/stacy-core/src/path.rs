@@ -46,11 +46,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(StacyError::InvalidPath(raw.to_string()));
     }
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
     if base.is_empty()
         || base == "."
         || base == ".."

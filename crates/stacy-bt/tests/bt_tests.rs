@@ -11,7 +11,9 @@ use stacy_bt::wire::{
     encode_bitfield, encode_ext_handshake, encode_ut_metadata_data, encode_ut_pex_added,
     read_handshake, read_message, write_handshake, write_message,
 };
-use stacy_bt::{MagnetLink, TorrentMeta, announce_tracker, download_magnet, download_torrent, TrackerEvent};
+use stacy_bt::{
+    MagnetLink, TorrentMeta, TrackerEvent, announce_tracker, download_magnet, download_torrent,
+};
 use stacy_core::{BtEncryptionMode, ProgressHandle, TransferOptions, sha1_raw};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -30,7 +32,10 @@ fn build_synthetic_torrent(payload: &[u8], piece_len: usize, tracker_url: &str) 
     info.insert(b"pieces".to_vec(), BVal::Bytes(pieces_concat));
 
     let mut root = BTreeMap::new();
-    root.insert(b"announce".to_vec(), BVal::Bytes(tracker_url.as_bytes().to_vec()));
+    root.insert(
+        b"announce".to_vec(),
+        BVal::Bytes(tracker_url.as_bytes().to_vec()),
+    );
     root.insert(b"info".to_vec(), BVal::Dict(info));
     BVal::Dict(root).encode()
 }
@@ -142,11 +147,13 @@ async fn test_torrent_swarm_download_from_local_peer_and_tracker() {
     let dir = std::env::temp_dir().join(format!("stacy_bt_test_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut options = TransferOptions::default();
-    options.dir = dir.clone();
-    options.enable_dht = false;
-    options.bt_listen_port = 0;
-    options.seed_time_secs = Some(0);
+    let options = TransferOptions {
+        dir: dir.clone(),
+        enable_dht: false,
+        bt_listen_port: 0,
+        seed_time_secs: Some(0),
+        ..Default::default()
+    };
 
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);
@@ -185,11 +192,17 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
             let payload_c = Arc::clone(&payload_arc);
             let raw_c = Arc::clone(&raw_info_arc);
             tokio::spawn(async move {
-                let Ok(remote_hs) = read_handshake(&mut sock).await else { return };
+                let Ok(remote_hs) = read_handshake(&mut sock).await else {
+                    return;
+                };
                 if remote_hs.info_hash != info_hash {
                     return;
                 }
-                let _ = write_handshake(&mut sock, &Handshake::new(info_hash, *b"-MAGSEED000000000001")).await;
+                let _ = write_handshake(
+                    &mut sock,
+                    &Handshake::new(info_hash, *b"-MAGSEED000000000001"),
+                )
+                .await;
                 let _ = write_message(&mut sock, &encode_ext_handshake(Some(raw_c.len()))).await;
                 let _ = write_message(&mut sock, &PeerMessage::HaveAll).await;
                 let _ = write_message(&mut sock, &PeerMessage::Unchoke).await;
@@ -209,15 +222,25 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
                                 decode_ut_metadata_msg(&payload)
                             {
                                 let start = piece * stacy_bt::wire::METADATA_PIECE_SIZE;
-                                let end = (start + stacy_bt::wire::METADATA_PIECE_SIZE).min(raw_c.len());
+                                let end =
+                                    (start + stacy_bt::wire::METADATA_PIECE_SIZE).min(raw_c.len());
                                 let _ = write_message(
                                     &mut sock,
-                                    &encode_ut_metadata_data(peer_ut_meta, piece, raw_c.len(), &raw_c[start..end]),
+                                    &encode_ut_metadata_data(
+                                        peer_ut_meta,
+                                        piece,
+                                        raw_c.len(),
+                                        &raw_c[start..end],
+                                    ),
                                 )
                                 .await;
                             }
                         }
-                        PeerMessage::Request { index, begin, length } => {
+                        PeerMessage::Request {
+                            index,
+                            begin,
+                            length,
+                        } => {
                             let s = (index as usize) * piece_len + (begin as usize);
                             let e = s + (length as usize);
                             let _ = write_message(
@@ -251,7 +274,10 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
         while let Ok((mut s, _)) = tracker_listener.accept().await {
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf).await;
-            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = s.write_all(hdr.as_bytes()).await;
             let _ = s.write_all(&body).await;
         }
@@ -264,16 +290,21 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
     );
     let magnet = MagnetLink::parse(&magnet_uri).unwrap();
 
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = std::env::temp_dir().join(format!("stacy_magnet_test_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut opts = TransferOptions::default();
-    opts.dir = dir.clone();
-    opts.enable_dht = false;
-    opts.bt_enable_lpd = false;
-    opts.bt_listen_port = 0;
-    opts.seed_time_secs = Some(0);
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        enable_dht: false,
+        bt_enable_lpd: false,
+        bt_listen_port: 0,
+        seed_time_secs: Some(0),
+        ..Default::default()
+    };
 
     let (_tx, rx) = watch::channel(false);
     download_magnet(&magnet, &opts, &ProgressHandle::new(rx))
@@ -351,7 +382,10 @@ async fn test_udp_tracker_mse_encryption_fast_ext_and_lpd() {
     });
     let cs = TcpStream::connect(a).await.unwrap();
     let mut cli_ps = negotiate_outbound_mse(cs, &ih).await.unwrap();
-    assert_eq!(read_message(&mut cli_ps).await.unwrap(), PeerMessage::HaveAll);
+    assert_eq!(
+        read_message(&mut cli_ps).await.unwrap(),
+        PeerMessage::HaveAll
+    );
     write_message(
         &mut cli_ps,
         &PeerMessage::RejectRequest {
@@ -366,7 +400,10 @@ async fn test_udp_tracker_mse_encryption_fast_ext_and_lpd() {
 
     // 3. LPD format/parse check
     let pkt = format_lpd_announce(&ih, 6885);
-    assert_eq!(parse_lpd_announce(pkt.as_bytes(), &hex::encode(ih)), Some(6885));
+    assert_eq!(
+        parse_lpd_announce(pkt.as_bytes(), &hex::encode(ih)),
+        Some(6885)
+    );
 
     // 4. Multi-file selective download + --index-out mapping
     let file_a = b"AAAA".repeat(1024);
@@ -380,16 +417,25 @@ async fn test_udp_tracker_mse_encryption_fast_ext_and_lpd() {
     }
     let mut fa_dict = BTreeMap::new();
     fa_dict.insert(b"length".to_vec(), BVal::Int(file_a.len() as i64));
-    fa_dict.insert(b"path".to_vec(), BVal::List(vec![BVal::Bytes(b"a.bin".to_vec())]));
+    fa_dict.insert(
+        b"path".to_vec(),
+        BVal::List(vec![BVal::Bytes(b"a.bin".to_vec())]),
+    );
     let mut fb_dict = BTreeMap::new();
     fb_dict.insert(b"length".to_vec(), BVal::Int(file_b.len() as i64));
-    fb_dict.insert(b"path".to_vec(), BVal::List(vec![BVal::Bytes(b"b.bin".to_vec())]));
+    fb_dict.insert(
+        b"path".to_vec(),
+        BVal::List(vec![BVal::Bytes(b"b.bin".to_vec())]),
+    );
 
     let mut multi_info = BTreeMap::new();
     multi_info.insert(b"name".to_vec(), BVal::Bytes(b"bundle".to_vec()));
     multi_info.insert(b"piece length".to_vec(), BVal::Int(4096));
     multi_info.insert(b"pieces".to_vec(), BVal::Bytes(pieces));
-    multi_info.insert(b"files".to_vec(), BVal::List(vec![BVal::Dict(fa_dict), BVal::Dict(fb_dict)]));
+    multi_info.insert(
+        b"files".to_vec(),
+        BVal::List(vec![BVal::Dict(fa_dict), BVal::Dict(fb_dict)]),
+    );
     multi_info.insert(b"private".to_vec(), BVal::Int(1));
     let mut multi_root = BTreeMap::new();
     multi_root.insert(b"info".to_vec(), BVal::Dict(multi_info));
@@ -400,7 +446,10 @@ async fn test_udp_tracker_mse_encryption_fast_ext_and_lpd() {
     let layout = meta.to_piece_layout(&[2], &idx_out).unwrap();
     assert!(!layout.files[0].selected);
     assert!(layout.files[1].selected);
-    assert_eq!(layout.files[1].relative_path, std::path::PathBuf::from("renamed/custom_b.bin"));
+    assert_eq!(
+        layout.files[1].relative_path,
+        std::path::PathBuf::from("renamed/custom_b.bin")
+    );
     let _ = BtEncryptionMode::Auto;
 }
 

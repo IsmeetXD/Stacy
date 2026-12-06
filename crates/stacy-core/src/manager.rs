@@ -152,8 +152,16 @@ impl ProgressHandle {
             status,
             total_length: g.total_length,
             completed_length: g.completed_length,
-            download_speed: if status == JobStatus::Active { g.dl_speed } else { 0 },
-            upload_speed: if status == JobStatus::Active { g.ul_speed } else { 0 },
+            download_speed: if status == JobStatus::Active {
+                g.dl_speed
+            } else {
+                0
+            },
+            upload_speed: if status == JobStatus::Active {
+                g.ul_speed
+            } else {
+                0
+            },
             upload_length: g.upload_length,
             connections: g.connections,
             error_message: err,
@@ -426,17 +434,30 @@ impl JobManager {
         let Some(job) = jobs.get(gid) else {
             return Err(StacyError::NotFound(gid.to_string()));
         };
-        if matches!(job.status, JobStatus::Active | JobStatus::Waiting | JobStatus::Paused) {
-            return Err(StacyError::Config(format!("Job {gid} is still active or paused")));
+        if matches!(
+            job.status,
+            JobStatus::Active | JobStatus::Waiting | JobStatus::Paused
+        ) {
+            return Err(StacyError::Config(format!(
+                "Job {gid} is still active or paused"
+            )));
         }
         jobs.remove(gid);
-        self.order.write().expect("order lock").retain(|id| id != gid);
+        self.order
+            .write()
+            .expect("order lock")
+            .retain(|id| id != gid);
         Ok(())
     }
 
     pub fn purge_download_results(&self) {
         let mut jobs = self.jobs.write().expect("jobs lock");
-        jobs.retain(|_, j| matches!(j.status, JobStatus::Active | JobStatus::Waiting | JobStatus::Paused));
+        jobs.retain(|_, j| {
+            matches!(
+                j.status,
+                JobStatus::Active | JobStatus::Waiting | JobStatus::Paused
+            )
+        });
         let mut order = self.order.write().expect("order lock");
         order.retain(|gid| jobs.contains_key(gid));
     }
@@ -455,7 +476,12 @@ impl JobManager {
             .map(|j| j.options.dir.to_string_lossy().to_string())
     }
 
-    pub fn update_options(&self, gid: &str, max_download_limit: Option<u64>, max_upload_limit: Option<u64>) -> Result<()> {
+    pub fn update_options(
+        &self,
+        gid: &str,
+        max_download_limit: Option<u64>,
+        max_upload_limit: Option<u64>,
+    ) -> Result<()> {
         let mut jobs = self.jobs.write().expect("jobs lock");
         let job = jobs
             .get_mut(gid)

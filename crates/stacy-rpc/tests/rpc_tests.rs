@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use stacy_core::{BoxFuture, JobManager, JobRunner, JobSpec, ProgressHandle, Result, TransferOptions};
+use stacy_core::{
+    BoxFuture, JobManager, JobRunner, JobSpec, ProgressHandle, Result, TransferOptions,
+};
 use stacy_rpc::{RpcConfig, build_rpc_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -240,12 +242,18 @@ async fn test_aria2_frontend_compat_multicall_version_and_cors() {
 
     // 1. CORS OPTIONS preflight for browser UIs like AriaNg
     let mut opt_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let opt_req = format!("OPTIONS /jsonrpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://localhost:8080\r\nConnection: close\r\n\r\n");
+    let opt_req = format!(
+        "OPTIONS /jsonrpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://localhost:8080\r\nConnection: close\r\n\r\n"
+    );
     opt_stream.write_all(opt_req.as_bytes()).await.unwrap();
     let mut opt_resp = String::new();
     opt_stream.read_to_string(&mut opt_resp).await.unwrap();
     assert!(opt_resp.contains("204 No Content"));
-    assert!(opt_resp.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+    assert!(
+        opt_resp
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *")
+    );
 
     // 2. system.multicall calling aria2.getVersion + aria2.getGlobalOption + aria2.addUri
     let mc = reqwest_free_http_post(
@@ -263,7 +271,13 @@ async fn test_aria2_frontend_compat_multicall_version_and_cors() {
     )
     .await;
     let arr = mc["result"].as_array().unwrap();
-    assert!(arr[0][0]["enabledFeatures"].as_array().unwrap().iter().any(|v| v == "BitTorrent"));
+    assert!(
+        arr[0][0]["enabledFeatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "BitTorrent")
+    );
     assert!(arr[1][0]["split"].is_string());
     let gid = arr[2][0].as_str().unwrap().to_string();
 

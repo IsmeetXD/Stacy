@@ -62,7 +62,8 @@ pub fn load_file_config(path: &Path) -> Result<FileConfig> {
         return Ok(FileConfig::default());
     }
     let raw = std::fs::read_to_string(path)?;
-    toml::from_str(&raw).map_err(|e| StacyError::Config(format!("Invalid config {}: {e}", path.display())))
+    toml::from_str(&raw)
+        .map_err(|e| StacyError::Config(format!("Invalid config {}: {e}", path.display())))
 }
 
 pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) {

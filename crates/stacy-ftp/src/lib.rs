@@ -42,7 +42,9 @@ pub async fn download_ftp(
     let (user, pass) = resolve_credentials(url, options);
     let remote_path = url.path().trim_start_matches('/');
     if remote_path.is_empty() {
-        return Err(StacyError::Protocol("FTP URL missing file path".to_string()));
+        return Err(StacyError::Protocol(
+            "FTP URL missing file path".to_string(),
+        ));
     }
 
     let filename = if let Some(ref custom) = options.out {
@@ -70,8 +72,18 @@ pub async fn download_ftp(
         .ok_or_else(|| StacyError::Protocol(format!("Failed to resolve FTP host {addr}")))?;
 
     let (probe_size, rest_supported) = if scheme == "ftps" {
-        let mut ftp = connect_ftps_stream(addr_sock, timeout, host, options.ftps_implicit || port == 990).await?;
-        ftp.set_mode(if options.ftp_pasv { Mode::Passive } else { Mode::Active });
+        let mut ftp = connect_ftps_stream(
+            addr_sock,
+            timeout,
+            host,
+            options.ftps_implicit || port == 990,
+        )
+        .await?;
+        ftp.set_mode(if options.ftp_pasv {
+            Mode::Passive
+        } else {
+            Mode::Active
+        });
         ftp.login(&user, &pass)
             .await
             .map_err(|e| StacyError::Auth(format!("FTP login failed: {e}")))?;
@@ -95,7 +107,11 @@ pub async fn download_ftp(
         let mut ftp = AsyncFtpStream::connect_timeout(addr_sock, timeout)
             .await
             .map_err(|e| StacyError::Protocol(format!("FTP connect failed: {e}")))?;
-        ftp.set_mode(if options.ftp_pasv { Mode::Passive } else { Mode::Active });
+        ftp.set_mode(if options.ftp_pasv {
+            Mode::Passive
+        } else {
+            Mode::Active
+        });
         ftp.login(&user, &pass)
             .await
             .map_err(|e| StacyError::Auth(format!("FTP login failed: {e}")))?;
@@ -118,15 +134,7 @@ pub async fn download_ftp(
     };
 
     if rest_supported && let Some(total_length) = probe_size {
-        segmented_ftp_download(
-            url,
-            &filename,
-            &out_path,
-            total_length,
-            options,
-            progress,
-        )
-        .await?;
+        segmented_ftp_download(url, &filename, &out_path, total_length, options, progress).await?;
     }
 
     if let Some(ref cs) = options.checksum {
@@ -167,7 +175,13 @@ pub async fn download_ftp_range(
     };
 
     if scheme == "ftps" {
-        let mut ftp = connect_ftps_stream(addr_sock, timeout, host, options.ftps_implicit || port == 990).await?;
+        let mut ftp = connect_ftps_stream(
+            addr_sock,
+            timeout,
+            host,
+            options.ftps_implicit || port == 990,
+        )
+        .await?;
         ftp.set_mode(mode);
         let data = read_range_from_stream(&mut ftp, &user, &pass, remote_path, start, len).await?;
         let _ = ftp.quit().await;

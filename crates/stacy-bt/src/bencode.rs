@@ -112,11 +112,13 @@ pub fn decode_torrent_with_raw_info(input: &[u8]) -> Result<(BVal, Vec<u8>)> {
     Ok((val, raw_info))
 }
 
+type DecodedWithSpan<'a> = (BVal, &'a [u8], Option<&'a [u8]>);
+
 fn decode_with_span(
     input: &[u8],
     capture_top_info: bool,
     depth: usize,
-) -> Result<(BVal, &[u8], Option<&[u8]>)> {
+) -> Result<DecodedWithSpan<'_>> {
     if depth > MAX_BENCODE_DEPTH {
         return Err(StacyError::Bencode(
             "Bencode nesting depth exceeded".to_string(),
@@ -135,9 +137,13 @@ fn decode_with_span(
             let num_bytes = &input[1..1 + end];
             let s = std::str::from_utf8(num_bytes)
                 .map_err(|_| StacyError::Bencode("Non-UTF8 integer".to_string()))?;
-            if (s.len() > 1 && s.starts_with('0')) || s == "-0" || s.starts_with("-0") && s.len() > 2
+            if (s.len() > 1 && s.starts_with('0'))
+                || s == "-0"
+                || s.starts_with("-0") && s.len() > 2
             {
-                return Err(StacyError::Bencode(format!("Invalid integer encoding: {s}")));
+                return Err(StacyError::Bencode(format!(
+                    "Invalid integer encoding: {s}"
+                )));
             }
             let val = s
                 .parse::<i64>()

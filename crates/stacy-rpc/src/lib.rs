@@ -174,10 +174,7 @@ fn cors_headers(allow_origin_all: bool) -> HeaderMap {
 }
 
 async fn handle_options_cors(State(state): State<RpcState>) -> impl IntoResponse {
-    (
-        StatusCode::NO_CONTENT,
-        cors_headers(state.allow_origin_all),
-    )
+    (StatusCode::NO_CONTENT, cors_headers(state.allow_origin_all))
 }
 
 async fn handle_http_rpc(
@@ -311,7 +308,12 @@ async fn dispatch_value_tracked(
     let mut params = match req.params {
         Some(Value::Array(arr)) => arr,
         None => Vec::new(),
-        Some(_) => return (JsonRpcResponse::err(id, -32602, "params must be an array"), false),
+        Some(_) => {
+            return (
+                JsonRpcResponse::err(id, -32602, "params must be an array"),
+                false,
+            );
+        }
     };
 
     let is_aria2 = req.method.starts_with("aria2.");
@@ -345,7 +347,8 @@ async fn dispatch_value_tracked(
                 "method": method_name,
                 "params": call_params
             });
-            let (sub_resp, authed) = Box::pin(dispatch_value_tracked(state, sub_req, bearer_ok)).await;
+            let (sub_resp, authed) =
+                Box::pin(dispatch_value_tracked(state, sub_req, bearer_ok)).await;
             any_authed |= authed;
             if let Some(err) = sub_resp.error {
                 results.push(json!({"code": err.code, "message": err.message}));
@@ -487,10 +490,7 @@ async fn dispatch_method(
                 ]
             }),
         ),
-        "getSessionInfo" => JsonRpcResponse::ok(
-            id,
-            json!({ "sessionId": state.session_id }),
-        ),
+        "getSessionInfo" => JsonRpcResponse::ok(id, json!({ "sessionId": state.session_id })),
         "pauseAll" | "forcePauseAll" => {
             state.manager.pause_all();
             JsonRpcResponse::ok(id, Value::String("OK".to_string()))
@@ -677,23 +677,29 @@ fn apply_rpc_options(mut opts: TransferOptions, val: Option<&Value>) -> Transfer
     {
         opts.max_upload_limit = ul;
     }
-    if let Some(split) = map
-        .get("split")
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<usize>().ok()).or_else(|| v.as_u64().map(|n| n as usize)))
-    {
+    if let Some(split) = map.get("split").and_then(|v| {
+        v.as_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| v.as_u64().map(|n| n as usize))
+    }) {
         opts.split = split.max(1);
     }
-    if let Some(conn) = map
-        .get("max-connection-per-server")
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<usize>().ok()).or_else(|| v.as_u64().map(|n| n as usize)))
-    {
+    if let Some(conn) = map.get("max-connection-per-server").and_then(|v| {
+        v.as_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| v.as_u64().map(|n| n as usize))
+    }) {
         opts.max_connection_per_server = conn.max(1);
     }
     if let Some(ua) = map.get("user-agent").and_then(|v| v.as_str()) {
         opts.user_agent = ua.to_string();
     }
     if let Some(proxy) = map.get("all-proxy").and_then(|v| v.as_str()) {
-        opts.proxy = if proxy.is_empty() { None } else { Some(proxy.to_string()) };
+        opts.proxy = if proxy.is_empty() {
+            None
+        } else {
+            Some(proxy.to_string())
+        };
     }
     if let Some(allow_ow) = map.get("allow-overwrite").and_then(|v| v.as_str()) {
         opts.allow_overwrite = allow_ow == "true";
@@ -711,10 +717,7 @@ fn parse_keys_filter(val: Option<&Value>) -> Option<Vec<String>> {
 }
 
 fn parse_slice_args(params: &[Value]) -> (isize, usize) {
-    let offset = params
-        .first()
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as isize;
+    let offset = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as isize;
     let num = params
         .get(1)
         .and_then(|v| v.as_u64())
@@ -751,11 +754,7 @@ fn format_aria2_files(snap: &JobSnapshot) -> Vec<Value> {
         .collect()
 }
 
-fn format_aria2_status(
-    snap: &JobSnapshot,
-    dir: Option<String>,
-    keys: Option<&[String]>,
-) -> Value {
+fn format_aria2_status(snap: &JobSnapshot, dir: Option<String>, keys: Option<&[String]>) -> Value {
     let status_str = match snap.status {
         JobStatus::Active => "active",
         JobStatus::Waiting => "waiting",

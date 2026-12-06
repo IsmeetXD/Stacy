@@ -81,7 +81,11 @@ async fn handle_mirror(State(st): State<MirrorState>, headers: HeaderMap) -> imp
         );
         return (StatusCode::PARTIAL_CONTENT, h, Body::from(slice));
     }
-    (StatusCode::OK, HeaderMap::new(), Body::from(st.payload.as_ref().clone()))
+    (
+        StatusCode::OK,
+        HeaderMap::new(),
+        Body::from(st.payload.as_ref().clone()),
+    )
 }
 
 #[tokio::test]
@@ -142,11 +146,13 @@ async fn test_metalink_corrupted_chunk_failover_and_os_language_ranking() {
     let dir = std::env::temp_dir().join(format!("stacy_ml_test_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut opts = TransferOptions::default();
-    opts.dir = dir.clone();
-    opts.split = 1;
-    opts.metalink_os = Some("linux".to_string());
-    opts.metalink_language = Some("en".to_string());
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        split: 1,
+        metalink_os: Some("linux".to_string()),
+        metalink_language: Some("en".to_string()),
+        ..Default::default()
+    };
 
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);

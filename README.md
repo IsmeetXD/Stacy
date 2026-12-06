@@ -82,16 +82,16 @@ brew install --build-from-source packaging/homebrew/stacy.rb
 
 ```sh
 # Replace VERSION and ARCH (amd64 or arm64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.5_amd64.deb"
-sudo apt install ./stacy_0.1.5_amd64.deb
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.6_amd64.deb"
+sudo apt install ./stacy_0.1.6_amd64.deb
 ```
 
 - **Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (`.rpm`, `x86_64` & `aarch64`):**
 
 ```sh
 # Replace VERSION and ARCH (x86_64 or aarch64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.5-1.x86_64.rpm"
-sudo dnf install ./stacy-0.1.5-1.x86_64.rpm
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.6-1.x86_64.rpm"
+sudo dnf install ./stacy-0.1.6-1.x86_64.rpm
 ```
 
 - **Arch Linux (`x86_64` & `aarch64`):**
@@ -314,9 +314,34 @@ STACY_RPC_SECRET="change-me" docker compose up -d
 
 ---
 
-## Development, Testing & Benchmarks
+### Verifying Release & Container Signatures (Sigstore Cosign)
+
+All release archives, packages, `SHA256SUMS.txt`, and GHCR container images are signed via keyless OIDC **Sigstore Cosign** in GitHub Actions:
 
 ```sh
+# Verify a release archive or SHA256SUMS.txt bundle
+cosign verify-blob \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity-regexp "^https://github\.com/IsmeetXD/Stacy/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS.txt
+
+# Verify the multi-arch container image
+cosign verify \
+  --certificate-identity-regexp "^https://github\.com/IsmeetXD/Stacy/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  ghcr.io/ismeetxd/stacy:latest
+```
+
+---
+
+## Development, Testing, Fuzzing & Benchmarks
+
+```sh
+# Format & lint checks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
 # Run the full unit and integration test suite across all crates
 cargo test --workspace
 
@@ -325,6 +350,9 @@ cargo build --release
 
 # Run the core engine throughput benchmark (DiskBackend uncached vs. 4 MiB cache, SHA-256, PieceStore)
 cargo run --release -p stacy-core --example bench_engine
+
+# Run continuous fuzzing on untrusted parsers (requires nightly + cargo-fuzz)
+cargo +nightly fuzz run fuzz_bencode -- -max_total_time=30
 ```
 
 ---

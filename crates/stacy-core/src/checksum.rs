@@ -194,6 +194,10 @@ pub fn parse_digest_header(header_val: &str) -> Vec<Checksum> {
             results.push(Checksum::new(algo, hex::encode(bytes)));
         }
     }
-    results.sort_by(|a, b| b.algorithm.strength_rank().cmp(&a.algorithm.strength_rank()));
+    results.sort_by(|a, b| {
+        b.algorithm
+            .strength_rank()
+            .cmp(&a.algorithm.strength_rank())
+    });
     results
 }

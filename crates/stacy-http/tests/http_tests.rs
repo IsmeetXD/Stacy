@@ -84,10 +84,12 @@ async fn test_segmented_http_download_and_digest_verification() {
     let dir = std::env::temp_dir().join(format!("stacy_http_test_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut options = TransferOptions::default();
-    options.dir = dir.clone();
-    options.split = 4;
-    options.min_split_size = 64 * 1024;
+    let options = TransferOptions {
+        dir: dir.clone(),
+        split: 4,
+        min_split_size: 64 * 1024,
+        ..Default::default()
+    };
 
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);
@@ -118,7 +120,11 @@ async fn handle_flaky(State(state): State<FlakyState>, headers: HeaderMap) -> im
         && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
     {
         if state.fail_once.fetch_add(1, Ordering::Relaxed) == 0 {
-            return (StatusCode::INTERNAL_SERVER_ERROR, HeaderMap::new(), Body::empty());
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                HeaderMap::new(),
+                Body::empty(),
+            );
         }
         let slice = state.payload[start..=end].to_vec();
         let mut h = HeaderMap::new();
@@ -135,7 +141,9 @@ async fn handle_flaky(State(state): State<FlakyState>, headers: HeaderMap) -> im
     h.insert(header::CONTENT_LENGTH, total.to_string().parse().unwrap());
     h.insert(
         header::CONTENT_DISPOSITION,
-        "attachment; filename=\"../../evil/safe.bin\"".parse().unwrap(),
+        "attachment; filename=\"../../evil/safe.bin\""
+            .parse()
+            .unwrap(),
     );
     h.insert(header::SET_COOKIE, "sid=xyz999; Path=/".parse().unwrap());
     h.insert(
@@ -144,7 +152,11 @@ async fn handle_flaky(State(state): State<FlakyState>, headers: HeaderMap) -> im
             .parse()
             .unwrap(),
     );
-    (StatusCode::OK, h, Body::from(state.payload.as_ref().clone()))
+    (
+        StatusCode::OK,
+        h,
+        Body::from(state.payload.as_ref().clone()),
+    )
 }
 
 #[tokio::test]
@@ -172,12 +184,14 @@ async fn test_http_retry_cookies_sanitization_and_metalink_link_probe() {
     std::fs::create_dir_all(&dir).unwrap();
     let cookie_file = dir.join("cookies.txt");
 
-    let mut options = TransferOptions::default();
-    options.dir = dir.clone();
-    options.split = 2;
-    options.min_split_size = 64 * 1024;
-    options.retries = 2;
-    options.save_cookies = Some(cookie_file.clone());
+    let options = TransferOptions {
+        dir: dir.clone(),
+        split: 2,
+        min_split_size: 64 * 1024,
+        retries: 2,
+        save_cookies: Some(cookie_file.clone()),
+        ..Default::default()
+    };
 
     let url = Url::parse(&format!("http://{addr}/file")).unwrap();
     let client = build_client(&(&options).into()).unwrap();
@@ -190,13 +204,17 @@ async fn test_http_retry_cookies_sanitization_and_metalink_link_probe() {
 
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);
-    let outcome = download_http(&[url.clone()], &options, &progress, false)
+    let outcome = download_http(std::slice::from_ref(&url), &options, &progress, false)
         .await
         .unwrap();
     let out_path = outcome.output_path.unwrap();
     assert_eq!(out_path.file_name().unwrap(), "safe.bin");
     assert_eq!(std::fs::read(&out_path).unwrap(), payload);
-    assert!(std::fs::read_to_string(&cookie_file).unwrap().contains("sid\txyz999"));
+    assert!(
+        std::fs::read_to_string(&cookie_file)
+            .unwrap()
+            .contains("sid\txyz999")
+    );
 
     // Verify checksum mismatch detection rejects bad digest cleanly.
     let mut bad_opts = options.clone();
@@ -219,9 +237,16 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
     let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 193) as u8).collect();
 
     // Mirror 0: HEAD succeeds for probe, Range returns 503 Service Unavailable.
-    async fn handle_broken_range(State(p): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+    async fn handle_broken_range(
+        State(p): State<Arc<Vec<u8>>>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
         if headers.contains_key(header::RANGE) {
-            return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new(), Body::empty());
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                HeaderMap::new(),
+                Body::empty(),
+            );
         }
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
@@ -229,7 +254,10 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
         (StatusCode::OK, h, Body::empty())
     }
 
-    async fn handle_healthy(State(p): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+    async fn handle_healthy(
+        State(p): State<Arc<Vec<u8>>>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
         let total = p.len();
         if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
             && let Some(spec) = range_val.strip_prefix("bytes=")
@@ -238,10 +266,17 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
         {
             let slice = p[start..=end].to_vec();
             let mut h = HeaderMap::new();
-            h.insert(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}").parse().unwrap());
+            h.insert(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total}").parse().unwrap(),
+            );
             return (StatusCode::PARTIAL_CONTENT, h, Body::from(slice));
         }
-        (StatusCode::OK, HeaderMap::new(), Body::from(p.as_ref().clone()))
+        (
+            StatusCode::OK,
+            HeaderMap::new(),
+            Body::from(p.as_ref().clone()),
+        )
     }
 
     let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -258,15 +293,20 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
         .with_state(Arc::new(payload.clone()));
     tokio::spawn(async move { axum::serve(l1, app1).await.unwrap() });
 
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = std::env::temp_dir().join(format!("stacy_http_mirror_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut options = TransferOptions::default();
-    options.dir = dir.clone();
-    options.split = 2;
-    options.min_split_size = 64 * 1024;
-    options.retries = 2;
+    let options = TransferOptions {
+        dir: dir.clone(),
+        split: 2,
+        min_split_size: 64 * 1024,
+        retries: 2,
+        ..Default::default()
+    };
 
     let u0 = Url::parse(&format!("http://{a0}/My%20File.bin")).unwrap();
     let u1 = Url::parse(&format!("http://{a1}/My%20File.bin")).unwrap();
@@ -283,7 +323,10 @@ async fn test_http_multi_mirror_failover_and_percent_decoded_filename() {
 
 #[tokio::test]
 async fn test_cookies_are_scoped_by_domain_path_and_scheme() {
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = std::env::temp_dir().join(format!("stacy_cookie_scope_{ns}"));
     std::fs::create_dir_all(&dir).unwrap();
     let cookie_file = dir.join("cookies.txt");
@@ -311,8 +354,10 @@ async fn test_cookies_are_scoped_by_domain_path_and_scheme() {
         .route("/other/file.txt", get(echo_cookies));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let mut options = TransferOptions::default();
-    options.load_cookies = Some(cookie_file);
+    let options = TransferOptions {
+        load_cookies: Some(cookie_file),
+        ..Default::default()
+    };
 
     let u_allowed = Url::parse(&format!("http://{addr}/allowed/file.txt")).unwrap();
     let (body_allowed, _) = stacy_http::download_to_memory(&u_allowed, &options)

@@ -5,10 +5,38 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint-and-audit:
+    name: Format, Clippy & Security Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run RustSec security audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   test:
     strategy:
       fail-fast: false
@@ -64,3 +92,26 @@ jobs:
             pkg install -y rust cmake perl5 pkgconf
           run: |
             cargo test --workspace --locked
+
+  live-smoke:
+    name: Live HTTPS + Checksum Smoke Test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build binary and verify live HTTPS transfer + SHA-256
+        run: |
+          cargo build --release --locked --bin stacy
+          EXPECTED="$(sha256sum LICENSE-MIT | awk '{print $1}')"
+          OUT_DIR="$(mktemp -d)"
+          ./target/release/stacy -d "$OUT_DIR" -o license.txt \
+            --checksum="sha-256=${EXPECTED}" --json -q \
+            "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/LICENSE-MIT"
+          cmp -s LICENSE-MIT "${OUT_DIR}/license.txt"

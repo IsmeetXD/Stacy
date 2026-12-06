@@ -114,5 +114,9 @@ pub fn parse_speed_limit(raw: &str) -> Option<u64> {
     } else {
         (lower.as_str(), 1u64)
     };
-    num_part.trim().parse::<u64>().ok().map(|n| n.saturating_mul(mul))
+    num_part
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|n| n.saturating_mul(mul))
 }

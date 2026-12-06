@@ -178,11 +178,13 @@ async fn test_sftp_segmented_multichannel_download_and_range() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let url = Url::parse(&format!("sftp://tester:s3cr3t@{addr}/remote/archive.bin")).unwrap();
-    let mut opts = TransferOptions::default();
-    opts.dir = dir.clone();
-    opts.ssh_strict_host_key = false;
-    opts.split = 4;
-    opts.min_split_size = 64 * 1024;
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        ssh_strict_host_key: false,
+        split: 4,
+        min_split_size: 64 * 1024,
+        ..Default::default()
+    };
 
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);

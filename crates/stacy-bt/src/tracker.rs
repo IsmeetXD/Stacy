@@ -265,7 +265,7 @@ async fn announce_udp(
 }
 
 pub fn parse_compact_peers_v4(data: &[u8], out: &mut Vec<SocketAddr>) {
-    for chunk in data.chunks_exact(6) {
+    for chunk in data.as_chunks::<6>().0 {
         let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
         let port = u16::from_be_bytes([chunk[4], chunk[5]]);
         if port > 0 {
@@ -275,7 +275,7 @@ pub fn parse_compact_peers_v4(data: &[u8], out: &mut Vec<SocketAddr>) {
 }
 
 pub fn parse_compact_peers_v6(data: &[u8], out: &mut Vec<SocketAddr>) {
-    for chunk in data.chunks_exact(18) {
+    for chunk in data.as_chunks::<18>().0 {
         let octets: [u8; 16] = chunk[..16].try_into().unwrap();
         let ip = Ipv6Addr::from(octets);
         let port = u16::from_be_bytes([chunk[16], chunk[17]]);

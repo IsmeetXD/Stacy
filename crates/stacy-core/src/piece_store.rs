@@ -112,7 +112,10 @@ impl PieceStore {
     }
 
     pub fn status(&self, index: usize) -> PieceStatus {
-        self.statuses.get(index).copied().unwrap_or(PieceStatus::Missing)
+        self.statuses
+            .get(index)
+            .copied()
+            .unwrap_or(PieceStatus::Missing)
     }
 
     pub fn is_wanted(&self, index: usize) -> bool {
@@ -141,9 +144,7 @@ impl PieceStore {
     pub fn wanted_bytes(&self) -> u64 {
         let mut total = 0u64;
         for (idx, want) in self.wanted.iter().enumerate() {
-            if *want
-                && let Some((_, len)) = self.layout.piece_range(idx)
-            {
+            if *want && let Some((_, len)) = self.layout.piece_range(idx) {
                 total += len;
             }
         }
@@ -158,9 +159,7 @@ impl PieceStore {
     }
 
     pub fn mark_all_verified(&mut self) {
-        for s in &mut self.statuses {
-            *s = PieceStatus::Verified;
-        }
+        self.statuses.fill(PieceStatus::Verified);
     }
 
     pub fn mark_verified(&mut self, index: usize) {
@@ -250,8 +249,8 @@ impl PieceStore {
             piece_length: self.layout.piece_length,
             completed: self.bitfield(),
         };
-        let json = serde_json::to_vec(&state)
-            .map_err(|e| StacyError::Io(std::io::Error::other(e)))?;
+        let json =
+            serde_json::to_vec(&state).map_err(|e| StacyError::Io(std::io::Error::other(e)))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

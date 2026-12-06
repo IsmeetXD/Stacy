@@ -191,8 +191,9 @@ fn parse_from_info(
         .dict_get(b"piece length")
         .and_then(|v| v.as_int())
         .filter(|&v| v > 0)
-        .ok_or_else(|| StacyError::Bencode("Torrent info missing valid 'piece length'".to_string()))?
-        as u64;
+        .ok_or_else(|| {
+            StacyError::Bencode("Torrent info missing valid 'piece length'".to_string())
+        })? as u64;
 
     let pieces_raw = info
         .dict_get(b"pieces")
@@ -203,14 +204,7 @@ fn parse_from_info(
             "Torrent 'pieces' length is not a multiple of 20".to_string(),
         ));
     }
-    let pieces: Vec<[u8; 20]> = pieces_raw
-        .chunks_exact(20)
-        .map(|chunk| {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(chunk);
-            h
-        })
-        .collect();
+    let pieces: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
 
     let private = info
         .dict_get(b"private")

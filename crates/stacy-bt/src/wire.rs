@@ -78,16 +78,35 @@ pub enum PeerMessage {
     NotInterested,
     Have(u32),
     Bitfield(Vec<u8>),
-    Request { index: u32, begin: u32, length: u32 },
-    Piece { index: u32, begin: u32, data: Vec<u8> },
-    Cancel { index: u32, begin: u32, length: u32 },
+    Request {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
+    Piece {
+        index: u32,
+        begin: u32,
+        data: Vec<u8>,
+    },
+    Cancel {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
     Port(u16),
     SuggestPiece(u32),
     HaveAll,
     HaveNone,
-    RejectRequest { index: u32, begin: u32, length: u32 },
+    RejectRequest {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
     AllowedFast(u32),
-    Extended { ext_id: u8, payload: Vec<u8> },
+    Extended {
+        ext_id: u8,
+        payload: Vec<u8>,
+    },
 }
 
 impl PeerMessage {
@@ -196,56 +215,66 @@ pub async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<PeerMessage
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload).await?;
-    let id = payload[0];
-    let body = &payload[1..];
+    PeerMessage::decode_frame(&payload)
+}
 
-    match id {
-        0 => Ok(PeerMessage::Choke),
-        1 => Ok(PeerMessage::Unchoke),
-        2 => Ok(PeerMessage::Interested),
-        3 => Ok(PeerMessage::NotInterested),
-        4 if body.len() == 4 => Ok(PeerMessage::Have(u32::from_be_bytes(
-            body.try_into().unwrap(),
-        ))),
-        5 => Ok(PeerMessage::Bitfield(body.to_vec())),
-        6 if body.len() == 12 => Ok(PeerMessage::Request {
-            index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-            begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-            length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
-        }),
-        7 if body.len() >= 8 => Ok(PeerMessage::Piece {
-            index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-            begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-            data: body[8..].to_vec(),
-        }),
-        8 if body.len() == 12 => Ok(PeerMessage::Cancel {
-            index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-            begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-            length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
-        }),
-        9 if body.len() == 2 => Ok(PeerMessage::Port(u16::from_be_bytes(
-            body.try_into().unwrap(),
-        ))),
-        13 if body.len() == 4 => Ok(PeerMessage::SuggestPiece(u32::from_be_bytes(
-            body.try_into().unwrap(),
-        ))),
-        14 if body.is_empty() => Ok(PeerMessage::HaveAll),
-        15 if body.is_empty() => Ok(PeerMessage::HaveNone),
-        16 if body.len() == 12 => Ok(PeerMessage::RejectRequest {
-            index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-            begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-            length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
-        }),
-        17 if body.len() == 4 => Ok(PeerMessage::AllowedFast(u32::from_be_bytes(
-            body.try_into().unwrap(),
-        ))),
-        20 if !body.is_empty() => Ok(PeerMessage::Extended {
-            ext_id: body[0],
-            payload: body[1..].to_vec(),
-        }),
-        other => Err(StacyError::Protocol(format!(
-            "Malformed or unsupported peer message id={other} len={len}"
-        ))),
+impl PeerMessage {
+    pub fn decode_frame(payload: &[u8]) -> Result<Self> {
+        if payload.is_empty() {
+            return Ok(PeerMessage::KeepAlive);
+        }
+        let len = payload.len();
+        let id = payload[0];
+        let body = &payload[1..];
+
+        match id {
+            0 => Ok(PeerMessage::Choke),
+            1 => Ok(PeerMessage::Unchoke),
+            2 => Ok(PeerMessage::Interested),
+            3 => Ok(PeerMessage::NotInterested),
+            4 if body.len() == 4 => Ok(PeerMessage::Have(u32::from_be_bytes(
+                body.try_into().unwrap(),
+            ))),
+            5 => Ok(PeerMessage::Bitfield(body.to_vec())),
+            6 if body.len() == 12 => Ok(PeerMessage::Request {
+                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+            }),
+            7 if body.len() >= 8 => Ok(PeerMessage::Piece {
+                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                data: body[8..].to_vec(),
+            }),
+            8 if body.len() == 12 => Ok(PeerMessage::Cancel {
+                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+            }),
+            9 if body.len() == 2 => Ok(PeerMessage::Port(u16::from_be_bytes(
+                body.try_into().unwrap(),
+            ))),
+            13 if body.len() == 4 => Ok(PeerMessage::SuggestPiece(u32::from_be_bytes(
+                body.try_into().unwrap(),
+            ))),
+            14 if body.is_empty() => Ok(PeerMessage::HaveAll),
+            15 if body.is_empty() => Ok(PeerMessage::HaveNone),
+            16 if body.len() == 12 => Ok(PeerMessage::RejectRequest {
+                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
+                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+            }),
+            17 if body.len() == 4 => Ok(PeerMessage::AllowedFast(u32::from_be_bytes(
+                body.try_into().unwrap(),
+            ))),
+            20 if !body.is_empty() => Ok(PeerMessage::Extended {
+                ext_id: body[0],
+                payload: body[1..].to_vec(),
+            }),
+            other => Err(StacyError::Protocol(format!(
+                "Malformed or unsupported peer message id={other} len={len}"
+            ))),
+        }
     }
 }
 
@@ -316,9 +345,17 @@ pub fn decode_ext_handshake(payload: &[u8]) -> Result<ExtHandshakeInfo> {
 
 #[derive(Debug)]
 pub enum UtMetadataMsg {
-    Request { piece: usize },
-    Data { piece: usize, total_size: usize, data: Vec<u8> },
-    Reject { piece: usize },
+    Request {
+        piece: usize,
+    },
+    Data {
+        piece: usize,
+        total_size: usize,
+        data: Vec<u8>,
+    },
+    Reject {
+        piece: usize,
+    },
 }
 
 pub fn encode_ut_metadata_request(peer_ext_id: u8, piece: usize) -> PeerMessage {

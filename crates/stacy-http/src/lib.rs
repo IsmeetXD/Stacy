@@ -46,7 +46,10 @@ pub fn build_http1_client(options: &TransferOptionsProxyRef<'_>) -> Result<Clien
     build_client_with_mode(options, true)
 }
 
-fn build_client_with_mode(options: &TransferOptionsProxyRef<'_>, http1_only: bool) -> Result<Client> {
+fn build_client_with_mode(
+    options: &TransferOptionsProxyRef<'_>,
+    http1_only: bool,
+) -> Result<Client> {
     let mut headers = HeaderMap::new();
     for raw in options.headers {
         if let Some((k, v)) = raw.split_once(':')
@@ -158,7 +161,8 @@ pub async fn probe_url(
                 let backoff_ms = (300 * (attempt as u64 + 1)).min(3000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 // Switch to a fresh HTTP/1.1 client on retry to bypass stalled HTTP/2 or pooled sockets.
-                active_client = build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
+                active_client =
+                    build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
             }
         }
     }
@@ -325,13 +329,14 @@ pub async fn download_range(
             resp.status()
         )));
     }
-    let expected_len = usize::try_from(len)
-        .map_err(|_| StacyError::Protocol("HTTP range length exceeds memory capacity".to_string()))?;
+    let expected_len = usize::try_from(len).map_err(|_| {
+        StacyError::Protocol("HTTP range length exceeds memory capacity".to_string())
+    })?;
     let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let part = chunk
-            .map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
+        let part =
+            chunk.map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
         if out.len().saturating_add(part.len()) > expected_len {
             return Err(StacyError::Protocol(format!(
                 "HTTP range body exceeded requested {len} bytes"
@@ -412,7 +417,8 @@ async fn send_get_with_retries(
         } else {
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
-        active_client = build_http1_client(&options.into()).unwrap_or_else(|_| initial_client.clone());
+        active_client =
+            build_http1_client(&options.into()).unwrap_or_else(|_| initial_client.clone());
     }
     unreachable!("loop always returns on attempt >= max_attempts")
 }
@@ -493,10 +499,20 @@ pub async fn download_http(
 
     if can_segment {
         let total = probe.total_length.expect("checked");
-        segmented_download(&client, urls, &filename, &out_path, total, options, progress, &limiter)
-            .await?;
+        segmented_download(
+            &client, urls, &filename, &out_path, total, options, progress, &limiter,
+        )
+        .await?;
     } else {
-        stream_download(&client, &probe.final_url, &out_path, options, progress, &limiter).await?;
+        stream_download(
+            &client,
+            &probe.final_url,
+            &out_path,
+            options,
+            progress,
+            &limiter,
+        )
+        .await?;
     }
 
     // Verify expected checksum (explicit user checksum takes priority, then HTTP Digest header).
@@ -817,7 +833,10 @@ fn parse_duplicate_links(val: &str) -> Vec<String> {
 
 fn cookie_domain_matches(host: &str, domain: &str, include_subdomains: bool) -> bool {
     let host_l = host.trim_end_matches('.').to_ascii_lowercase();
-    let dom_l = domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    let dom_l = domain
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_l.is_empty() || dom_l.is_empty() {
         return false;
     }
@@ -908,7 +927,9 @@ fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
             continue;
         }
         let clean_val = sanitize_cookie_field(rest.split(';').next().unwrap_or("").trim());
-        lines.push(format!("{host}\tFALSE\t/\t{secure}\t0\t{clean_name}\t{clean_val}"));
+        lines.push(format!(
+            "{host}\tFALSE\t/\t{secure}\t0\t{clean_name}\t{clean_val}"
+        ));
     }
     if lines.is_empty() {
         return;
@@ -916,8 +937,8 @@ fn save_response_cookies(resp: &reqwest::Response, save_path: Option<&Path>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut existing =
-        std::fs::read_to_string(path).unwrap_or_else(|_| "# Netscape HTTP Cookie File\n".to_string());
+    let mut existing = std::fs::read_to_string(path)
+        .unwrap_or_else(|_| "# Netscape HTTP Cookie File\n".to_string());
     if !existing.ends_with('\n') {
         existing.push('\n');
     }

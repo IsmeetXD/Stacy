@@ -2,6 +2,7 @@ target/
 .git/
 .github/
 docs/
+fuzz/
 packaging/
 downloads/
 config/

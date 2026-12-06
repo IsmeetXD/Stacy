@@ -15,7 +15,8 @@ pub async fn run_lpd_loop(
     peer_tx: mpsc::Sender<SocketAddr>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LPD_PORT)).await else {
+    let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LPD_PORT)).await
+    else {
         // Port 6771 may already be bound; fall back to ephemeral UDP socket for announce-only.
         if let Ok(send_sock) = UdpSocket::bind("0.0.0.0:0").await {
             let msg = format_lpd_announce(&info_hash, listen_port);

@@ -19,6 +19,8 @@ pub use disk::{AllocationMode, DiskBackend};
 pub use error::{Result, StacyError};
 pub use manager::{BoxFuture, JobManager, JobRunner, ProgressHandle};
 pub use netrc::{lookup_default_netrc, lookup_netrc_file, parse_netrc};
-pub use path::{filename_from_url, home_dir, resolve_safe_path, sanitize_filename, sanitize_relative_path};
+pub use path::{
+    filename_from_url, home_dir, resolve_safe_path, sanitize_filename, sanitize_relative_path,
+};
 pub use piece_store::{FileSpan, PieceLayout, PieceStatus, PieceStore};
 pub use rate_limit::{RateLimiter, parse_speed_limit};

@@ -94,7 +94,9 @@ pub async fn download_sftp(
     }
     let remote_path = url.path();
     if remote_path.is_empty() || remote_path == "/" {
-        return Err(StacyError::Protocol("SFTP URL missing file path".to_string()));
+        return Err(StacyError::Protocol(
+            "SFTP URL missing file path".to_string(),
+        ));
     }
 
     let filename = if let Some(ref custom) = options.out {
@@ -155,7 +157,7 @@ pub async fn download_sftp(
 
     if !store.is_complete() {
         let workers = if total_length >= options.min_split_size && options.split > 1 {
-            options.split.min(8).max(1)
+            options.split.clamp(1, 8)
         } else {
             1
         };
@@ -165,10 +167,9 @@ pub async fn download_sftp(
         }
 
         if workers == 1 {
-            let mut remote_file = sftp
-                .open(remote_path)
-                .await
-                .map_err(|e| StacyError::Protocol(format!("SFTP open failed for {remote_path}: {e}")))?;
+            let mut remote_file = sftp.open(remote_path).await.map_err(|e| {
+                StacyError::Protocol(format!("SFTP open failed for {remote_path}: {e}"))
+            })?;
 
             let mut last_save = Instant::now();
             progress.set_connections(1);
@@ -218,16 +219,15 @@ pub async fn download_sftp(
                 let last_save = Arc::clone(&last_save);
 
                 handles.push(tokio::spawn(async move {
-                    let ch = session
-                        .channel_open_session()
-                        .await
-                        .map_err(|e| StacyError::Protocol(format!("SSH channel open failed: {e}")))?;
-                    ch.request_subsystem(true, "sftp")
-                        .await
-                        .map_err(|e| StacyError::Protocol(format!("SFTP subsystem request failed: {e}")))?;
-                    let worker_sftp = SftpSession::new(ch.into_stream())
-                        .await
-                        .map_err(|e| StacyError::Protocol(format!("SFTP session init failed: {e}")))?;
+                    let ch = session.channel_open_session().await.map_err(|e| {
+                        StacyError::Protocol(format!("SSH channel open failed: {e}"))
+                    })?;
+                    ch.request_subsystem(true, "sftp").await.map_err(|e| {
+                        StacyError::Protocol(format!("SFTP subsystem request failed: {e}"))
+                    })?;
+                    let worker_sftp = SftpSession::new(ch.into_stream()).await.map_err(|e| {
+                        StacyError::Protocol(format!("SFTP session init failed: {e}"))
+                    })?;
                     let mut remote_file = worker_sftp
                         .open(&remote_path)
                         .await
