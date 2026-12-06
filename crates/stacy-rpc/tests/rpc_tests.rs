@@ -98,6 +98,16 @@ async fn test_jsonrpc_auth_add_uri_and_status() {
     )
     .await;
     assert_eq!(stat["result"]["status"], "complete");
+
+    // Healthcheck endpoint
+    let mut hs = tokio::net::TcpStream::connect(addr).await.unwrap();
+    hs.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut hresp = String::new();
+    hs.read_to_string(&mut hresp).await.unwrap();
+    assert!(hresp.starts_with("HTTP/1.1 200"));
+    assert!(hresp.contains("\"status\":\"ok\""));
 }
 
 #[tokio::test]

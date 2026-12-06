@@ -56,10 +56,12 @@ sha256_file() {
     sha256sum "$file" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v sha256 >/dev/null 2>&1; then
+    sha256 -q "$file"
   elif command -v openssl >/dev/null 2>&1; then
     openssl dgst -sha256 "$file" | awk '{print $NF}'
   else
-    echo "Error: no SHA-256 tool found (sha256sum, shasum, or openssl)." >&2
+    echo "Error: no SHA-256 tool found (sha256sum, shasum, sha256, or openssl)." >&2
     exit 1
   fi
 }
@@ -93,8 +95,9 @@ detect_linux_libc() {
 }
 
 case "$OS" in
-  Darwin) os_part="apple-darwin" ;;
-  Linux)  os_part="unknown-linux-$(detect_linux_libc)" ;;
+  Darwin)  os_part="apple-darwin" ;;
+  Linux)   os_part="unknown-linux-$(detect_linux_libc)" ;;
+  FreeBSD) os_part="unknown-freebsd" ;;
   MINGW*|MSYS*|CYGWIN*)
     echo "Windows detected: download stacy-x86_64-pc-windows-msvc.zip or stacy-aarch64-pc-windows-msvc.zip from https://github.com/${REPO}/releases" >&2
     exit 1

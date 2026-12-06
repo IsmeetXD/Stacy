@@ -8,7 +8,7 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 
 ## Key Highlights
 
-- **Cross-Platform & Multi-Architecture:** First-class prebuilt binaries and native packages for **macOS** (Apple Silicon & Intel), **Linux** (`x86_64` / AMD64 & `aarch64` / ARM64 across Debian, Ubuntu, Fedora, RHEL, openSUSE, Arch, and Alpine/musl), and **Windows** (`x64` & `ARM64`).
+- **Cross-Platform & Multi-Architecture:** First-class prebuilt binaries, containers, and native packages for **macOS** (Apple Silicon & Intel), **Linux** (`x86_64` / AMD64 & `aarch64` / ARM64 across Debian, Ubuntu, Fedora, RHEL, openSUSE, Arch, and Alpine/musl), **FreeBSD** (`x86_64` / `amd64`), **Windows** (`x64` & `ARM64`), and **Docker** (`linux/amd64` & `linux/arm64`).
 - **100% Safe Rust Core & Parsers:** Enforces `#![forbid(unsafe_code)]` across `stacy-core` and all protocol crates (`stacy-http`, `stacy-ftp`, `stacy-sftp`, `stacy-bt`, `stacy-metalink`, `stacy-rpc`).
 - **Unified Piece & Storage Engine:** Coordinates concurrent workers across protocols into a shared `PieceStore` bitmap with atomic `<target>.stacy` resume state, OS-native preallocation (`F_PREALLOCATE` / `fallocate` / NTFS allocation), bounded file descriptor pooling, and an optional in-memory write-coalescing cache (`--disk-cache`).
 - **Multi-Source & Hybrid Swarming:** Supports multi-mirror HTTP failover, Metalink chunk verification with automatic mirror failover, BEP-19 Web-Seeding, and hybrid HTTP/FTP + BitTorrent transfers (`-T`).
@@ -28,7 +28,9 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 | **Linux — Fedora / RHEL / Rocky / Alma / openSUSE** | `x86_64` (AMD64) & `aarch64` (ARM64) | Native `.rpm` packages (static `musl` binary + man page + completions), `install.sh` |
 | **Linux — Arch / Manjaro / EndeavourOS** | `x86_64` & `aarch64` | Arch [`PKGBUILD`](packaging/arch/PKGBUILD) (`makepkg -si`), `install.sh` |
 | **Linux — Alpine & Any Distro** | `x86_64` & `aarch64` | Zero-dependency static `unknown-linux-musl` & `unknown-linux-gnu` `.tar.gz` archives |
+| **FreeBSD** | `amd64` (`x86_64`) & `arm64` | `install.sh`, `.tar.gz` binary (`x86_64-unknown-freebsd`), or `pkg` + `cargo install` |
 | **Windows** | `x64` (Intel/AMD `x86_64`) & `ARM64` (`aarch64`) | Native `.zip` binaries (`stacy.exe`), PowerShell completions, `_netrc` & `%APPDATA%` support |
+| **Docker / Containers** | `linux/amd64` & `linux/arm64` | Distroless non-root GHCR images (`ghcr.io/ismeetxd/stacy`), `Dockerfile`, `docker-compose.yml` |
 
 ---
 
@@ -80,16 +82,16 @@ brew install --build-from-source packaging/homebrew/stacy.rb
 
 ```sh
 # Replace VERSION and ARCH (amd64 or arm64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.4_amd64.deb"
-sudo apt install ./stacy_0.1.4_amd64.deb
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.1.5_amd64.deb"
+sudo apt install ./stacy_0.1.5_amd64.deb
 ```
 
 - **Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (`.rpm`, `x86_64` & `aarch64`):**
 
 ```sh
 # Replace VERSION and ARCH (x86_64 or aarch64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.4-1.x86_64.rpm"
-sudo dnf install ./stacy-0.1.4-1.x86_64.rpm
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.1.5-1.x86_64.rpm"
+sudo dnf install ./stacy-0.1.5-1.x86_64.rpm
 ```
 
 - **Arch Linux (`x86_64` & `aarch64`):**
@@ -99,6 +101,16 @@ cd packaging/arch && makepkg -si
 ```
 
 - **Alpine / Container / Older Linux:** Use `install.sh` (automatically picks the static `musl` binary) or download `stacy-x86_64-unknown-linux-musl.tar.gz` / `stacy-aarch64-unknown-linux-musl.tar.gz` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).
+
+### FreeBSD (`amd64` & `arm64`)
+
+- **Prebuilt Binary (`amd64`):** Run `install.sh` (`curl -fsSL https://raw.githubusercontent.com/IsmeetXD/Stacy/main/install.sh | bash`) or download `stacy-x86_64-unknown-freebsd.tar.gz` from [GitHub Releases](https://github.com/IsmeetXD/Stacy/releases).
+- **Build via `pkg` + Cargo:**
+
+```sh
+sudo pkg install -y rust cmake perl5 pkgconf
+cargo install --git https://github.com/IsmeetXD/Stacy stacy-cli
+```
 
 ### Windows (`x64` Intel/AMD & `ARM64`)
 
@@ -255,6 +267,33 @@ curl -s http://127.0.0.1:6800/jsonrpc \
 ```
 
 > **Security note:** Always pass `--rpc-secret` when combining `--enable-rpc` with `--rpc-listen-all`, since an unauthenticated RPC endpoint exposed on `0.0.0.0` allows remote clients to queue downloads and set output directories.
+
+---
+
+## Docker & Container Deployment
+
+Multi-architecture (`linux/amd64` and `linux/arm64`) distroless non-root images are published to GitHub Container Registry (`ghcr.io/ismeetxd/stacy`), built from static `musl` binaries with `ca-certificates` included for `rustls`.
+
+### One-Off CLI Download
+
+```sh
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/downloads" \
+  ghcr.io/ismeetxd/stacy:latest -x 8 -s 8 "https://example.com/archive.tar.zst"
+```
+
+### Daemon Mode with Docker Compose
+
+Run `stacy` as a hardened, non-root JSON-RPC 2.0 daemon using the included [`docker-compose.yml`](docker-compose.yml):
+
+```sh
+mkdir -p downloads config cache
+STACY_RPC_SECRET="change-me" docker compose up -d
+```
+
+- **Healthcheck (`GET /healthz` & `--healthcheck`):** Built-in distroless-native health probe (`stacy --healthcheck`) checks `127.0.0.1:6800/healthz` with no shell or `curl` required.
+- **Hot Config Reload:** Reload `/config/stacy.toml` without restarting active transfers via `docker kill -s HUP stacy`.
+- **Graceful Shutdown:** Uses exec-form `ENTRYPOINT` and `STOPSIGNAL SIGTERM` so `docker stop` flushes `--disk-cache` and saves `.stacy` resume files cleanly.
+- **SFTP Inside Containers:** Mount `~/.ssh/known_hosts` and keys read-only into `/home/nonroot/.ssh` when transferring over SFTP.
 
 ---
 

@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,6 +108,7 @@ pub fn build_rpc_router_with_shared_options(
         session_id: "stacy-session-1".to_string(),
     };
     Router::new()
+        .route("/healthz", get(handle_healthz))
         .route(
             "/jsonrpc",
             post(handle_http_rpc)
@@ -115,6 +116,10 @@ pub fn build_rpc_router_with_shared_options(
                 .options(handle_options_cors),
         )
         .with_state(state)
+}
+
+async fn handle_healthz() -> impl IntoResponse {
+    (StatusCode::OK, axum::Json(json!({ "status": "ok" })))
 }
 
 pub async fn serve_rpc(manager: Arc<JobManager>, config: RpcConfig) -> Result<()> {

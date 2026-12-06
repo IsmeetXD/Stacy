@@ -1,0 +1,11 @@
+target/
+.git/
+.github/
+docs/
+packaging/
+downloads/
+config/
+cache/
+*.stacy
+*.torrent
+*.log

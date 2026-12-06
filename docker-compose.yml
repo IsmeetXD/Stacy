@@ -1,0 +1,33 @@
+services:
+  stacy:
+    build: .
+    image: ghcr.io/ismeetxd/stacy:0.1.5
+    container_name: stacy
+    restart: unless-stopped
+    user: "1000:1000" # match your host UID/GID so downloaded files have clean ownership
+    command:
+      - --enable-rpc
+      - --rpc-listen-all
+      - --rpc-listen-port=6800
+      - --rpc-secret=${STACY_RPC_SECRET:?set STACY_RPC_SECRET}
+      - --rpc-allow-origin-all
+      - --dir=/downloads
+      - --disk-cache=16M
+    ports:
+      - "127.0.0.1:6800:6800/tcp" # bind RPC to localhost on host unless reverse-proxied
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    volumes:
+      - ./downloads:/downloads
+      - ./config:/config
+      - ./cache:/cache
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/stacy", "--healthcheck", "--rpc-listen-port=6800"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

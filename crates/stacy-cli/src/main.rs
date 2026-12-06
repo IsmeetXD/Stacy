@@ -472,6 +472,10 @@ struct Cli {
     /// Print troff man page (stacy.1) and exit
     #[arg(long = "generate-man", help_heading = "Config, Output & Utilities")]
     generate_man: bool,
+
+    /// Probe local JSON-RPC /healthz endpoint and exit 0 if healthy (for Docker/systemd)
+    #[arg(long = "healthcheck", help_heading = "Config, Output & Utilities")]
+    healthcheck: bool,
 }
 
 #[tokio::main]
@@ -536,6 +540,10 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
         {
             rpc_allow_origin_all = cors;
         }
+    }
+
+    if cli.healthcheck {
+        return Ok(run_healthcheck(rpc_port).await);
     }
 
     apply_cli_overrides(&mut options, &cli)?;
@@ -644,6 +652,31 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     }
 
     Ok(if had_error { 1 } else { 0 })
+}
+
+async fn run_healthcheck(port: u16) -> i32 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_secs(2);
+    let Ok(Ok(mut stream)) = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await else {
+        return 1;
+    };
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return 1;
+    }
+    let mut buf = [0u8; 256];
+    match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
 }
 
 fn classify_target(target: &str) -> JobSpec {
@@ -1347,5 +1380,9 @@ mod tests {
         let c13 = Cli::try_parse_from(["stacy", "--generate-man"]).unwrap();
         assert!(c13.generate_man);
         assert!(render_man_page().contains(".TH STACY 1"));
+
+        let c14 = Cli::try_parse_from(["stacy", "--healthcheck", "--rpc-listen-port", "6805"]).unwrap();
+        assert!(c14.healthcheck);
+        assert_eq!(c14.rpc_listen_port, 6805);
     }
 }

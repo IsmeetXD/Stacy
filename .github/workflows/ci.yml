@@ -49,3 +49,18 @@ jobs:
         if: matrix.cross_target != ''
         continue-on-error: ${{ matrix.cross_target == 'aarch64-pc-windows-msvc' }}
         run: cargo check --workspace --locked --target ${{ matrix.cross_target }}
+
+  freebsd:
+    name: FreeBSD x86_64
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run workspace tests on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y rust cmake perl5 pkgconf
+          run: |
+            cargo test --workspace --locked
