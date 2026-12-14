@@ -129,14 +129,18 @@ async fn test_torrent_swarm_download_from_local_peer_and_tracker() {
         let body = BVal::Dict(d).encode();
 
         while let Ok((mut s, _)) = tracker_listener.accept().await {
-            let mut req_buf = [0u8; 2048];
-            let _ = s.read(&mut req_buf).await;
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = s.write_all(hdr.as_bytes()).await;
-            let _ = s.write_all(&body).await;
+            let body_c = body.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let _ = s.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_c.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body_c).await;
+                let _ = s.shutdown().await;
+            });
         }
     });
 
@@ -158,7 +162,13 @@ async fn test_torrent_swarm_download_from_local_peer_and_tracker() {
     let (_tx, rx) = watch::channel(false);
     let progress = ProgressHandle::new(rx);
 
-    download_torrent(&meta, &options, &progress).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        download_torrent(&meta, &options, &progress),
+    )
+    .await
+    .expect("torrent download test timed out")
+    .unwrap();
     assert_eq!(std::fs::read(dir.join("sample.bin")).unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(dir);
@@ -272,14 +282,18 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
         d.insert(b"peers".to_vec(), BVal::Bytes(compact));
         let body = BVal::Dict(d).encode();
         while let Ok((mut s, _)) = tracker_listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = s.read(&mut buf).await;
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = s.write_all(hdr.as_bytes()).await;
-            let _ = s.write_all(&body).await;
+            let body_c = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_c.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body_c).await;
+                let _ = s.shutdown().await;
+            });
         }
     });
 
@@ -307,9 +321,13 @@ async fn test_magnet_ut_metadata_fetch_and_download() {
     };
 
     let (_tx, rx) = watch::channel(false);
-    download_magnet(&magnet, &opts, &ProgressHandle::new(rx))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        download_magnet(&magnet, &opts, &ProgressHandle::new(rx)),
+    )
+    .await
+    .expect("magnet download test timed out")
+    .unwrap();
     assert_eq!(std::fs::read(dir.join("magnet.bin")).unwrap(), payload);
 
     let _ = std::fs::remove_dir_all(dir);

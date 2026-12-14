@@ -97,20 +97,26 @@ pub async fn fetch_magnet_metadata(
         ));
     }
 
-    for addr in candidates.into_iter().take(options.bt_max_peers.max(10)) {
-        if progress.is_cancelled() {
-            return Err(StacyError::Cancelled);
+    for pass in 0..2 {
+        for &addr in candidates.iter().take(options.bt_max_peers.max(10)) {
+            if progress.is_cancelled() {
+                return Err(StacyError::Cancelled);
+            }
+            if let Ok(raw_info) =
+                fetch_metadata_from_peer(addr, magnet.info_hash, peer_id, options.timeout_secs)
+                    .await
+                && let Ok(meta) = TorrentMeta::from_info_bytes(
+                    &raw_info,
+                    magnet.info_hash,
+                    magnet.trackers.clone(),
+                    magnet.web_seeds.clone(),
+                )
+            {
+                return Ok(meta);
+            }
         }
-        if let Ok(raw_info) =
-            fetch_metadata_from_peer(addr, magnet.info_hash, peer_id, options.timeout_secs).await
-            && let Ok(meta) = TorrentMeta::from_info_bytes(
-                &raw_info,
-                magnet.info_hash,
-                magnet.trackers.clone(),
-                magnet.web_seeds.clone(),
-            )
-        {
-            return Ok(meta);
+        if pass == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -411,24 +417,38 @@ pub async fn download_torrent(
     let conn_enc = options.bt_encryption;
     let conn_ih = meta.info_hash;
     let conn_handle = tokio::spawn(async move {
-        let mut known = HashSet::new();
+        let in_flight_addrs = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        let cooldowns = Arc::new(Mutex::new(HashMap::<SocketAddr, Instant>::new()));
         let mut cancel = conn_cancel;
         loop {
             tokio::select! {
                 _ = cancel.changed() => break,
                 maybe_addr = peer_rx.recv() => {
                     let Some(addr) = maybe_addr else { break };
-                    if !known.insert(addr) {
-                        continue;
+                    {
+                        let mut active_set = in_flight_addrs.lock().await;
+                        if active_set.contains(&addr) {
+                            continue;
+                        }
+                        let cd_guard = cooldowns.lock().await;
+                        if cd_guard.get(&addr).is_some_and(|until| Instant::now() < *until) {
+                            continue;
+                        }
+                        active_set.insert(addr);
                     }
                     let active = conn_swarm.lock().await.active_peers;
                     if active >= max_peers {
+                        in_flight_addrs.lock().await.remove(&addr);
                         continue;
                     }
                     let s = Arc::clone(&conn_swarm);
                     let ptx = conn_peer_tx.clone();
+                    let active_set_c = Arc::clone(&in_flight_addrs);
+                    let cooldowns_c = Arc::clone(&cooldowns);
                     tokio::spawn(async move {
                         let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await else {
+                            cooldowns_c.lock().await.insert(addr, Instant::now() + Duration::from_secs(2));
+                            active_set_c.lock().await.remove(&addr);
                             return;
                         };
                         {
@@ -457,6 +477,8 @@ pub async fn download_torrent(
                                 }
                             }
                         }
+                        cooldowns_c.lock().await.insert(addr, Instant::now() + Duration::from_secs(2));
+                        active_set_c.lock().await.remove(&addr);
                     });
                 }
             }
@@ -663,6 +685,14 @@ async fn run_discovery_loop(
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+        let sleep_secs = {
+            let g = swarm.lock().await;
+            if !g.store.is_complete() && g.active_peers == 0 {
+                interval.min(3)
+            } else {
+                interval
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
     }
 }
