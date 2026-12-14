@@ -1,11 +1,11 @@
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 
 use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha512};
-use tokio::io::AsyncReadExt;
 
 use crate::error::{Result, StacyError};
 
@@ -126,56 +126,32 @@ pub fn sha1_raw(data: &[u8]) -> [u8; 20] {
     out
 }
 
-pub async fn hash_file(algorithm: HashAlgorithm, path: &Path) -> Result<String> {
-    let mut file = tokio::fs::File::open(path).await?;
+fn hash_reader<D: Digest>(mut file: std::fs::File) -> Result<String> {
+    let mut h = D::new();
     let mut buf = vec![0u8; 64 * 1024];
-
-    match algorithm {
-        HashAlgorithm::Md5 => {
-            let mut h = Md5::new();
-            loop {
-                let n = file.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(hex::encode(h.finalize()))
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        HashAlgorithm::Sha1 => {
-            let mut h = Sha1::new();
-            loop {
-                let n = file.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(hex::encode(h.finalize()))
-        }
-        HashAlgorithm::Sha256 => {
-            let mut h = Sha256::new();
-            loop {
-                let n = file.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(hex::encode(h.finalize()))
-        }
-        HashAlgorithm::Sha512 => {
-            let mut h = Sha512::new();
-            loop {
-                let n = file.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(hex::encode(h.finalize()))
-        }
+        h.update(&buf[..n]);
     }
+    Ok(hex::encode(h.finalize()))
+}
+
+pub async fn hash_file(algorithm: HashAlgorithm, path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path)?;
+        match algorithm {
+            HashAlgorithm::Md5 => hash_reader::<Md5>(file),
+            HashAlgorithm::Sha1 => hash_reader::<Sha1>(file),
+            HashAlgorithm::Sha256 => hash_reader::<Sha256>(file),
+            HashAlgorithm::Sha512 => hash_reader::<Sha512>(file),
+        }
+    })
+    .await
+    .map_err(|e| StacyError::Io(std::io::Error::other(e)))?
 }
 
 /// Parses RFC 3230 / RFC 6249 `Digest` header values such as `SHA-256=<base64>` or `MD5=<base64>`.

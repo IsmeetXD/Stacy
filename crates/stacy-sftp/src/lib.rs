@@ -104,8 +104,27 @@ pub async fn download_sftp(
     } else {
         filename_from_url(url)
     };
-    std::fs::create_dir_all(&options.dir)?;
+    tokio::fs::create_dir_all(&options.dir).await?;
     let out_path = options.dir.join(&filename);
+    let control_path = PathBuf::from(format!("{}.stacy", out_path.display()));
+    let part_path = PathBuf::from(format!("{}.part", out_path.display()));
+    let legacy_resume =
+        options.auto_continue && out_path.exists() && control_path.exists() && !part_path.exists();
+    if out_path.exists() && !options.allow_overwrite && !legacy_resume {
+        return Err(StacyError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("File already exists: {}", out_path.display()),
+        )));
+    }
+    let stage_path = if legacy_resume {
+        out_path.clone()
+    } else {
+        part_path
+    };
+    let stage_filename = stage_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{filename}.part"));
     progress.set_files(vec![out_path.to_string_lossy().to_string()]);
 
     let session = Arc::new(connect_and_auth(url, options).await?);
@@ -136,11 +155,10 @@ pub async fn download_sftp(
     } else {
         512 * 1024
     };
-    let layout = PieceLayout::single_file(PathBuf::from(&filename), total_length, chunk_size);
+    let layout = PieceLayout::single_file(PathBuf::from(&stage_filename), total_length, chunk_size);
     let mut store = PieceStore::new(layout);
-    let control_path = PathBuf::from(format!("{}.stacy", out_path.display()));
     let resumed = if options.auto_continue {
-        store.load_state(&control_path).unwrap_or(false)
+        store.load_state_async(&control_path).await.unwrap_or(false)
     } else {
         false
     };
@@ -153,7 +171,9 @@ pub async fn download_sftp(
         false,
         options.disk_cache_bytes,
     )?;
-    disk.prepare(options.allocation_mode, options.allow_overwrite, resumed)?;
+    let allow_part_overwrite = options.allow_overwrite || stage_filename.ends_with(".part");
+    disk.prepare_async(options.allocation_mode, allow_part_overwrite, resumed)
+        .await?;
 
     if !store.is_complete() {
         let workers = if total_length >= options.min_split_size && options.split > 1 {
@@ -177,7 +197,7 @@ pub async fn download_sftp(
             while let Some((idx, offset, len)) = store.claim_next_missing() {
                 if progress.is_cancelled() {
                     store.mark_missing(idx);
-                    let _ = disk.flush();
+                    let _ = disk.flush_async().await;
                     let _ = store.save_state(&control_path);
                     progress.set_connections(0);
                     return Err(StacyError::Cancelled);
@@ -187,10 +207,7 @@ pub async fn download_sftp(
                 remote_file.read_exact(&mut buf).await?;
                 limiter.acquire(buf.len()).await;
 
-                let disk_clone = disk.clone();
-                tokio::task::spawn_blocking(move || disk_clone.write_at(offset, &buf))
-                    .await
-                    .map_err(|e| StacyError::Io(std::io::Error::other(e)))??;
+                disk.write_at_async(offset, buf).await?;
 
                 store.mark_verified(idx);
                 progress.add_completed_bytes(len);
@@ -200,7 +217,7 @@ pub async fn download_sftp(
                 }
             }
             progress.set_connections(0);
-            disk.flush()?;
+            disk.flush_async().await?;
         } else {
             let _ = sftp.close().await;
             let store_arc = Arc::new(tokio::sync::Mutex::new(store));
@@ -284,29 +301,36 @@ pub async fn download_sftp(
                 }
             }
             progress.set_connections(0);
-            disk.flush()?;
+            disk.flush_async().await?;
             let guard = store_arc.lock().await;
             if let Some(e) = first_err {
                 let _ = guard.save_state(&control_path);
                 return Err(e);
             }
             if guard.is_complete() {
-                PieceStore::remove_state(&control_path);
+                PieceStore::remove_state_async(&control_path).await;
             }
+            drop(guard);
             if let Some(ref cs) = options.checksum {
-                cs.verify_file(&out_path).await?;
+                cs.verify_file(&stage_path).await?;
+            }
+            if stage_path != out_path {
+                tokio::fs::rename(&stage_path, &out_path).await?;
             }
             return Ok(out_path);
         }
     }
 
     if store.is_complete() {
-        PieceStore::remove_state(&control_path);
+        PieceStore::remove_state_async(&control_path).await;
     }
     let _ = sftp.close().await;
 
     if let Some(ref cs) = options.checksum {
-        cs.verify_file(&out_path).await?;
+        cs.verify_file(&stage_path).await?;
+    }
+    if stage_path != out_path {
+        tokio::fs::rename(&stage_path, &out_path).await?;
     }
 
     Ok(out_path)

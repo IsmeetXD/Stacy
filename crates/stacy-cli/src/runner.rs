@@ -5,7 +5,7 @@ use stacy_core::{
     TransferOptions,
 };
 use stacy_ftp::download_ftp;
-use stacy_http::{build_client, download_http, probe_url};
+use stacy_http::{build_client, download_http_with_probe, probe_url};
 use stacy_metalink::{download_metalink, parse_metalink};
 use stacy_sftp::download_sftp;
 use url::Url;
@@ -34,7 +34,7 @@ async fn execute_job(
 ) -> Result<()> {
     match spec {
         JobSpec::TorrentFile { path } => {
-            let bytes = std::fs::read(&path)?;
+            let bytes = tokio::fs::read(&path).await?;
             let meta = TorrentMeta::from_bytes(&bytes)?;
             download_torrent(&meta, &options, &progress).await
         }
@@ -50,7 +50,7 @@ async fn execute_job(
             download_magnet(&magnet, &options, &progress).await
         }
         JobSpec::MetalinkFile { path } => {
-            let xml = std::fs::read_to_string(&path)?;
+            let xml = tokio::fs::read_to_string(&path).await?;
             let doc = parse_metalink(&xml)?;
             download_metalink(&doc, &options, &progress).await
         }
@@ -128,11 +128,13 @@ async fn run_http_or_meta(
 
     if is_torrent {
         let in_mem = options.follow_torrent == FollowTorrentMode::Mem;
-        let outcome = download_http(urls, options, progress, in_mem).await?;
+        let outcome =
+            download_http_with_probe(urls, options, progress, in_mem, Some(client), Some(probe))
+                .await?;
         let raw_bytes = if let Some(b) = outcome.in_memory {
             b
         } else if let Some(p) = outcome.output_path {
-            std::fs::read(p)?
+            tokio::fs::read(p).await?
         } else {
             return Err(StacyError::Protocol(
                 "Missing downloaded torrent bytes".to_string(),
@@ -150,7 +152,9 @@ async fn run_http_or_meta(
         || urls[0].path().to_ascii_lowercase().ends_with(".meta4");
 
     if is_metalink {
-        let outcome = download_http(urls, options, progress, true).await?;
+        let outcome =
+            download_http_with_probe(urls, options, progress, true, Some(client), Some(probe))
+                .await?;
         let raw_bytes = outcome.in_memory.unwrap_or_default();
         let xml = String::from_utf8(raw_bytes)
             .map_err(|e| StacyError::Metalink(format!("Remote Metalink not UTF-8: {e}")))?;
@@ -175,6 +179,14 @@ async fn run_http_or_meta(
         eff_options.checksum = Some(cs.clone());
     }
 
-    download_http(&all_urls, &eff_options, progress, false).await?;
+    download_http_with_probe(
+        &all_urls,
+        &eff_options,
+        progress,
+        false,
+        Some(client),
+        Some(probe),
+    )
+    .await?;
     Ok(())
 }

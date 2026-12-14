@@ -214,14 +214,14 @@ async fn announce_udp(
             "Short UDP tracker connect response".to_string(),
         ));
     }
-    let action = u32::from_be_bytes(buf[0..4].try_into().unwrap());
-    let resp_tx = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+    let action = read_u32_be(&buf[0..4])?;
+    let resp_tx = read_u32_be(&buf[4..8])?;
     if action != 0 || resp_tx != tx_id {
         return Err(StacyError::Protocol(
             "Invalid UDP tracker connect response".to_string(),
         ));
     }
-    let conn_id = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+    let conn_id = read_u64_be(&buf[8..16])?;
 
     let mut ann_req = Vec::with_capacity(98);
     ann_req.extend_from_slice(&conn_id.to_be_bytes());
@@ -247,14 +247,14 @@ async fn announce_udp(
             "Short UDP tracker announce response".to_string(),
         ));
     }
-    let ann_action = u32::from_be_bytes(buf[0..4].try_into().unwrap());
-    let ann_tx = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+    let ann_action = read_u32_be(&buf[0..4])?;
+    let ann_tx = read_u32_be(&buf[4..8])?;
     if ann_action != 1 || ann_tx != tx_id2 {
         return Err(StacyError::Protocol(
             "Invalid UDP tracker announce response".to_string(),
         ));
     }
-    let interval = u32::from_be_bytes(buf[8..12].try_into().unwrap()).max(30) as u64;
+    let interval = read_u32_be(&buf[8..12])?.max(30) as u64;
     let mut peers = Vec::new();
     if target.is_ipv6() {
         parse_compact_peers_v6(&buf[20..n2], &mut peers);
@@ -262,6 +262,20 @@ async fn announce_udp(
         parse_compact_peers_v4(&buf[20..n2], &mut peers);
     }
     Ok(TrackerResponse { interval, peers })
+}
+
+fn read_u32_be(slice: &[u8]) -> Result<u32> {
+    let bytes: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| StacyError::Protocol("Malformed UDP tracker u32 field".to_string()))?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_u64_be(slice: &[u8]) -> Result<u64> {
+    let bytes: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| StacyError::Protocol("Malformed UDP tracker u64 field".to_string()))?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 pub fn parse_compact_peers_v4(data: &[u8], out: &mut Vec<SocketAddr>) {
@@ -276,7 +290,9 @@ pub fn parse_compact_peers_v4(data: &[u8], out: &mut Vec<SocketAddr>) {
 
 pub fn parse_compact_peers_v6(data: &[u8], out: &mut Vec<SocketAddr>) {
     for chunk in data.as_chunks::<18>().0 {
-        let octets: [u8; 16] = chunk[..16].try_into().unwrap();
+        let Ok(octets) = <[u8; 16]>::try_from(&chunk[..16]) else {
+            continue;
+        };
         let ip = Ipv6Addr::from(octets);
         let port = u16::from_be_bytes([chunk[16], chunk[17]]);
         if port > 0 {

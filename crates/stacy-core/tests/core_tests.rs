@@ -229,3 +229,42 @@ async fn test_job_manager_lifecycle_and_bt_event() {
     assert!(methods.contains(&"stacy.onDownloadComplete".to_string()));
     assert!(methods.contains(&"stacy.onBtDownloadComplete".to_string()));
 }
+
+#[tokio::test]
+async fn test_piece_store_validator_invalidation_and_global_rate_limit() {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_val_test_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctrl = dir.join("file.bin.stacy");
+
+    let layout = PieceLayout::single_file(PathBuf::from("file.bin"), 4096, 1024);
+    let mut store = PieceStore::new(layout.clone());
+    store.set_validators(Some("\"v1\"".to_string()), None);
+    store.mark_verified(0);
+    store.save_state(&ctrl).unwrap();
+
+    // Matching ETag resumes cleanly
+    let mut same = PieceStore::new(layout.clone());
+    same.set_validators(Some("\"v1\"".to_string()), None);
+    assert!(same.load_state_async(&ctrl).await.unwrap());
+    assert_eq!(same.completed_bytes(), 1024);
+
+    // Mismatched ETag invalidates resume state even when length matches
+    let mut changed = PieceStore::new(layout);
+    changed.set_validators(Some("\"v2\"".to_string()), None);
+    assert!(!changed.load_state_async(&ctrl).await.unwrap());
+    assert_eq!(changed.completed_bytes(), 0);
+
+    // Parent global limiter throttles child limiter
+    let global = RateLimiter::new(16_384);
+    let child = RateLimiter::with_parent(0, global.clone());
+    child.acquire(16_384).await;
+    let start = std::time::Instant::now();
+    child.acquire(8_192).await;
+    assert!(start.elapsed() >= std::time::Duration::from_millis(350));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

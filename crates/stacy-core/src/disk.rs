@@ -373,6 +373,43 @@ impl DiskBackend {
     pub fn primary_path(&self) -> Option<&Path> {
         self.files.first().map(|f| f.full_path.as_path())
     }
+
+    pub async fn prepare_async(
+        &self,
+        mode: AllocationMode,
+        allow_overwrite: bool,
+        resume: bool,
+    ) -> Result<()> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || disk.prepare(mode, allow_overwrite, resume))
+            .await
+            .map_err(|e| StacyError::Io(std::io::Error::other(e)))?
+    }
+
+    pub async fn write_at_async(
+        &self,
+        global_offset: u64,
+        data: impl AsRef<[u8]> + Send + 'static,
+    ) -> Result<()> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || disk.write_at(global_offset, data.as_ref()))
+            .await
+            .map_err(|e| StacyError::Io(std::io::Error::other(e)))?
+    }
+
+    pub async fn read_at_async(&self, global_offset: u64, len: usize) -> Result<Vec<u8>> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || disk.read_at(global_offset, len))
+            .await
+            .map_err(|e| StacyError::Io(std::io::Error::other(e)))?
+    }
+
+    pub async fn flush_async(&self) -> Result<()> {
+        let disk = self.clone();
+        tokio::task::spawn_blocking(move || disk.flush())
+            .await
+            .map_err(|e| StacyError::Io(std::io::Error::other(e)))?
+    }
 }
 
 #[cfg(target_os = "macos")]

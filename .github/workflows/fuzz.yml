@@ -24,6 +24,8 @@ jobs:
           - fuzz_peer_wire
           - fuzz_metalink
           - fuzz_http_headers
+          - fuzz_magnet_netrc
+          - fuzz_jsonrpc
 
     runs-on: ubuntu-24.04
     steps:

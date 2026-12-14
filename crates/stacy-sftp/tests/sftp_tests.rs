@@ -196,3 +196,78 @@ async fn test_sftp_segmented_multichannel_download_and_range() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn test_sftp_auth_failure_strict_host_key_and_cancellation() {
+    let payload: Vec<u8> = vec![7u8; 8192];
+    let host_key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let cfg = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        auth_rejection_time: std::time::Duration::from_millis(10),
+        auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
+        ..Default::default()
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut srv = MockSftpServer {
+        payload: Arc::new(payload),
+    };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(cfg, &listener).await;
+    });
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_sftp_err_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Strict host key verification rejects unknown ephemeral server key
+    let url = Url::parse(&format!("sftp://tester:s3cr3t@{addr}/remote/archive.bin")).unwrap();
+    let strict_opts = TransferOptions {
+        dir: dir.clone(),
+        ssh_strict_host_key: true,
+        ..Default::default()
+    };
+    let (_tx1, rx1) = watch::channel(false);
+    let err_host = download_sftp(&url, &strict_opts, &ProgressHandle::new(rx1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_host, stacy_core::StacyError::Protocol(_)),
+        "expected strict host key rejection, got: {err_host:?}"
+    );
+
+    // 2. Wrong password rejected when strict host key is disabled
+    let bad_auth_url = Url::parse(&format!(
+        "sftp://tester:wrongpass@{addr}/remote/archive.bin"
+    ))
+    .unwrap();
+    let relaxed_opts = TransferOptions {
+        dir: dir.clone(),
+        ssh_strict_host_key: false,
+        ..Default::default()
+    };
+    let (_tx2, rx2) = watch::channel(false);
+    let err_auth = download_sftp(&bad_auth_url, &relaxed_opts, &ProgressHandle::new(rx2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_auth, stacy_core::StacyError::Auth(_)),
+        "expected Auth error on bad SSH credentials, got: {err_auth:?}"
+    );
+
+    // 3. Pre-cancelled transfer returns Cancelled
+    let (_tx3, rx3) = watch::channel(true);
+    let err_cancel = download_sftp(&url, &relaxed_opts, &ProgressHandle::new(rx3))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_cancel, stacy_core::StacyError::Cancelled),
+        "expected Cancelled error, got: {err_cancel:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

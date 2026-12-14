@@ -28,7 +28,11 @@ async fn spawn_mock_ftp_server(payload: Arc<Vec<u8>>) -> SocketAddr {
                     if upper.starts_with("USER ") {
                         let _ = writer.write_all(b"331 password required\r\n").await;
                     } else if upper.starts_with("PASS ") {
-                        let _ = writer.write_all(b"230 login ok\r\n").await;
+                        if line[5..].trim() == "wrongpass" {
+                            let _ = writer.write_all(b"530 Login incorrect\r\n").await;
+                        } else {
+                            let _ = writer.write_all(b"230 login ok\r\n").await;
+                        }
                     } else if upper.starts_with("TYPE ") {
                         let _ = writer.write_all(b"200 binary mode\r\n").await;
                     } else if upper.starts_with("SIZE ") {
@@ -123,6 +127,65 @@ async fn test_ftp_download_resume_and_range() {
     let progress2 = ProgressHandle::new(rx2);
     let out_seg = download_ftp(&seg_url, &seg_opts, &progress2).await.unwrap();
     assert_eq!(std::fs::read(&out_seg).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_ftp_auth_failure_overwrite_guard_and_cancellation() {
+    let payload: Vec<u8> = vec![42u8; 4096];
+    let addr = spawn_mock_ftp_server(Arc::new(payload)).await;
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_ftp_err_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Bad credentials rejected by FTP server
+    let bad_url = Url::parse(&format!("ftp://alice:wrongpass@{addr}/pub/blob.bin")).unwrap();
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        ..Default::default()
+    };
+    let (_tx1, rx1) = watch::channel(false);
+    let err = download_ftp(&bad_url, &opts, &ProgressHandle::new(rx1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, stacy_core::StacyError::Auth(_)),
+        "expected Auth error on bad auth, got: {err:?}"
+    );
+
+    // 2. Existing file rejected when allow_overwrite = false and auto_continue = false
+    let ok_url = Url::parse(&format!("ftp://alice:secret@{addr}/pub/existing.bin")).unwrap();
+    std::fs::write(dir.join("existing.bin"), b"already here").unwrap();
+    let no_resume_opts = TransferOptions {
+        dir: dir.clone(),
+        allow_overwrite: false,
+        auto_continue: false,
+        ..Default::default()
+    };
+    let (_tx2, rx2) = watch::channel(false);
+    let err_exists = download_ftp(&ok_url, &no_resume_opts, &ProgressHandle::new(rx2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_exists, stacy_core::StacyError::Io(_)),
+        "expected IO AlreadyExists error, got: {err_exists:?}"
+    );
+
+    // 3. Pre-cancelled transfer returns Cancelled
+    let (_tx3, rx3) = watch::channel(true);
+    let cancel_url = Url::parse(&format!("ftp://alice:secret@{addr}/pub/cancel.bin")).unwrap();
+    let err_cancel = download_ftp(&cancel_url, &opts, &ProgressHandle::new(rx3))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_cancel, stacy_core::StacyError::Cancelled),
+        "expected Cancelled error, got: {err_cancel:?}"
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }

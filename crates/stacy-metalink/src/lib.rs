@@ -2,7 +2,7 @@
 
 pub mod parser;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stacy_bt::{TorrentMeta, download_torrent};
@@ -45,7 +45,7 @@ async fn download_metalink_file(
     let rel_path = sanitize_relative_path(&file.name)?;
     let out_path = options.dir.join(&rel_path);
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
 
     let ranked_urls = rank_urls(&file.urls, options);
@@ -58,6 +58,7 @@ async fn download_metalink_file(
             &rel_path,
             total_len,
             pieces,
+            file.hashes.first(),
             &ranked_urls,
             options,
             progress,
@@ -65,9 +66,6 @@ async fn download_metalink_file(
         .await
         .is_ok()
     {
-        if let Some(strongest) = file.hashes.first() {
-            strongest.verify_file(&out_path).await?;
-        }
         return Ok(());
     }
 
@@ -120,19 +118,38 @@ async fn download_metalink_file(
 }
 
 async fn download_chunked_mirrors(
-    rel_path: &PathBuf,
+    rel_path: &Path,
     total_len: u64,
     pieces: &MetalinkPieces,
+    expected_hash: Option<&stacy_core::Checksum>,
     mirrors: &[MetalinkUrl],
     options: &TransferOptions,
     progress: &ProgressHandle,
 ) -> Result<()> {
+    let out_path = options.dir.join(rel_path);
+    let control_path = PathBuf::from(format!("{}.stacy", out_path.display()));
+    let part_rel = PathBuf::from(format!("{}.part", rel_path.display()));
+    let part_path = options.dir.join(&part_rel);
+    let legacy_resume =
+        options.auto_continue && out_path.exists() && control_path.exists() && !part_path.exists();
+    if out_path.exists() && !options.allow_overwrite && !legacy_resume {
+        return Err(StacyError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("File already exists: {}", out_path.display()),
+        )));
+    }
+    let (stage_rel, stage_path) = if legacy_resume {
+        (rel_path.to_path_buf(), out_path.clone())
+    } else {
+        (part_rel, part_path)
+    };
+
     let layout = PieceLayout {
         total_length: total_len,
         piece_length: pieces.length,
         piece_hashes: pieces.hashes.clone(),
         files: vec![FileSpan {
-            relative_path: rel_path.clone(),
+            relative_path: stage_rel.clone(),
             length: total_len,
             offset: 0,
             selected: true,
@@ -140,10 +157,8 @@ async fn download_chunked_mirrors(
     };
 
     let mut store = PieceStore::new(layout);
-    let out_path = options.dir.join(rel_path);
-    let control_path = PathBuf::from(format!("{}.stacy", out_path.display()));
     let resumed = if options.auto_continue {
-        store.load_state(&control_path).unwrap_or(false)
+        store.load_state_async(&control_path).await.unwrap_or(false)
     } else {
         false
     };
@@ -158,10 +173,18 @@ async fn download_chunked_mirrors(
         false,
         options.disk_cache_bytes,
     )?;
-    disk.prepare(options.allocation_mode, options.allow_overwrite, resumed)?;
+    let allow_part_overwrite = options.allow_overwrite || !legacy_resume;
+    disk.prepare_async(options.allocation_mode, allow_part_overwrite, resumed)
+        .await?;
 
     if store.is_complete() {
-        PieceStore::remove_state(&control_path);
+        PieceStore::remove_state_async(&control_path).await;
+        if let Some(cs) = expected_hash {
+            cs.verify_file(&stage_path).await?;
+        }
+        if stage_path != out_path {
+            tokio::fs::rename(&stage_path, &out_path).await?;
+        }
         return Ok(());
     }
 
@@ -259,14 +282,21 @@ async fn download_chunked_mirrors(
     }
 
     progress.set_connections(0);
-    disk.flush()?;
+    disk.flush_async().await?;
     let guard = store.lock().await;
     if let Some(e) = err {
         let _ = guard.save_state(&control_path);
         return Err(e);
     }
     if guard.is_complete() {
-        PieceStore::remove_state(&control_path);
+        PieceStore::remove_state_async(&control_path).await;
+    }
+    drop(guard);
+    if let Some(cs) = expected_hash {
+        cs.verify_file(&stage_path).await?;
+    }
+    if stage_path != out_path {
+        tokio::fs::rename(&stage_path, &out_path).await?;
     }
     Ok(())
 }

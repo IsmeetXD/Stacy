@@ -373,3 +373,150 @@ async fn test_cookies_are_scoped_by_domain_path_and_scheme() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn test_download_http_with_probe_skips_duplicate_head() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let head_count = Arc::new(AtomicUsize::new(0));
+    let hc_clone = Arc::clone(&head_count);
+    let payload = b"hello-reused-probe".to_vec();
+    let payload_clone = payload.clone();
+
+    let app = Router::new().route(
+        "/file.bin",
+        get(move || {
+            let p = payload_clone.clone();
+            async move { (StatusCode::OK, p) }
+        })
+        .head(move || {
+            hc_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_LENGTH, "18"),
+                        (header::ACCEPT_RANGES, "none"),
+                    ],
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_reuse_probe_{ns}"));
+    let options = TransferOptions {
+        dir: dir.clone(),
+        ..Default::default()
+    };
+    let url = Url::parse(&format!("http://{addr}/file.bin")).unwrap();
+    let client = build_client(&(&options).into()).unwrap();
+    let probe = probe_url(&client, &url, &options).await.unwrap();
+    assert_eq!(head_count.load(Ordering::SeqCst), 1);
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let progress = ProgressHandle::new(rx);
+    let outcome = stacy_http::download_http_with_probe(
+        &[url],
+        &options,
+        &progress,
+        false,
+        Some(client),
+        Some(probe),
+    )
+    .await
+    .unwrap();
+
+    // Still 1 HEAD request total: download_http_with_probe reused the provided probe.
+    assert_eq!(head_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(outcome.output_path.unwrap()).unwrap(),
+        payload
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn test_set_cookie_attributes_and_dedup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let req_num = Arc::new(AtomicUsize::new(0));
+    let req_clone = Arc::clone(&req_num);
+
+    let app = Router::new().route(
+        "/sub/item",
+        get(move || {
+            let n = req_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut hdrs = HeaderMap::new();
+                if n == 0 {
+                    hdrs.append(
+                        header::SET_COOKIE,
+                        "sid=v1; Path=/sub; Max-Age=3600; HttpOnly".parse().unwrap(),
+                    );
+                    hdrs.append(
+                        header::SET_COOKIE,
+                        "exp=ok; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Secure"
+                            .parse()
+                            .unwrap(),
+                    );
+                    hdrs.append(
+                        header::SET_COOKIE,
+                        "bad=nope; Domain=evil.example; Path=/".parse().unwrap(),
+                    );
+                } else {
+                    hdrs.append(
+                        header::SET_COOKIE,
+                        "sid=v2; Path=/sub; Max-Age=7200; HttpOnly".parse().unwrap(),
+                    );
+                }
+                (StatusCode::OK, hdrs, "ok")
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_set_cookie_attr_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cookie_file = dir.join("cookies.txt");
+
+    let options = TransferOptions {
+        save_cookies: Some(cookie_file.clone()),
+        ..Default::default()
+    };
+    let url = Url::parse(&format!("http://{addr}/sub/item")).unwrap();
+
+    // First response saves sid=v1 and exp=ok, rejecting evil.example.
+    let _ = stacy_http::download_to_memory(&url, &options)
+        .await
+        .unwrap();
+    // Second response updates sid=v2 in place rather than duplicating.
+    let _ = stacy_http::download_to_memory(&url, &options)
+        .await
+        .unwrap();
+
+    let saved = std::fs::read_to_string(&cookie_file).unwrap();
+    assert!(!saved.contains("evil.example"));
+    assert!(!saved.contains("sid\tv1"));
+    assert!(saved.contains("#HttpOnly_127.0.0.1\tFALSE\t/sub\tFALSE\t"));
+    assert!(saved.contains("sid\tv2"));
+    // exp=ok had Expires=2037-10-21T07:28:00Z (epoch 2139722880) and Secure=TRUE
+    assert!(saved.contains("127.0.0.1\tFALSE\t/sub\tTRUE\t2139722880\texp\tok"));
+    assert_eq!(saved.matches("\tsid\t").count(), 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

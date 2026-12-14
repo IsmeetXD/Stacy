@@ -232,41 +232,33 @@ impl PeerMessage {
             1 => Ok(PeerMessage::Unchoke),
             2 => Ok(PeerMessage::Interested),
             3 => Ok(PeerMessage::NotInterested),
-            4 if body.len() == 4 => Ok(PeerMessage::Have(u32::from_be_bytes(
-                body.try_into().unwrap(),
-            ))),
+            4 if body.len() == 4 => Ok(PeerMessage::Have(read_be_u32(body)?)),
             5 => Ok(PeerMessage::Bitfield(body.to_vec())),
             6 if body.len() == 12 => Ok(PeerMessage::Request {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+                index: read_be_u32(&body[0..4])?,
+                begin: read_be_u32(&body[4..8])?,
+                length: read_be_u32(&body[8..12])?,
             }),
             7 if body.len() >= 8 => Ok(PeerMessage::Piece {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
+                index: read_be_u32(&body[0..4])?,
+                begin: read_be_u32(&body[4..8])?,
                 data: body[8..].to_vec(),
             }),
             8 if body.len() == 12 => Ok(PeerMessage::Cancel {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+                index: read_be_u32(&body[0..4])?,
+                begin: read_be_u32(&body[4..8])?,
+                length: read_be_u32(&body[8..12])?,
             }),
-            9 if body.len() == 2 => Ok(PeerMessage::Port(u16::from_be_bytes(
-                body.try_into().unwrap(),
-            ))),
-            13 if body.len() == 4 => Ok(PeerMessage::SuggestPiece(u32::from_be_bytes(
-                body.try_into().unwrap(),
-            ))),
+            9 if body.len() == 2 => Ok(PeerMessage::Port(read_be_u16(body)?)),
+            13 if body.len() == 4 => Ok(PeerMessage::SuggestPiece(read_be_u32(body)?)),
             14 if body.is_empty() => Ok(PeerMessage::HaveAll),
             15 if body.is_empty() => Ok(PeerMessage::HaveNone),
             16 if body.len() == 12 => Ok(PeerMessage::RejectRequest {
-                index: u32::from_be_bytes(body[0..4].try_into().unwrap()),
-                begin: u32::from_be_bytes(body[4..8].try_into().unwrap()),
-                length: u32::from_be_bytes(body[8..12].try_into().unwrap()),
+                index: read_be_u32(&body[0..4])?,
+                begin: read_be_u32(&body[4..8])?,
+                length: read_be_u32(&body[8..12])?,
             }),
-            17 if body.len() == 4 => Ok(PeerMessage::AllowedFast(u32::from_be_bytes(
-                body.try_into().unwrap(),
-            ))),
+            17 if body.len() == 4 => Ok(PeerMessage::AllowedFast(read_be_u32(body)?)),
             20 if !body.is_empty() => Ok(PeerMessage::Extended {
                 ext_id: body[0],
                 payload: body[1..].to_vec(),
@@ -276,6 +268,20 @@ impl PeerMessage {
             ))),
         }
     }
+}
+
+fn read_be_u16(slice: &[u8]) -> Result<u16> {
+    let bytes: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| StacyError::Protocol("Malformed peer wire u16 field".to_string()))?;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+fn read_be_u32(slice: &[u8]) -> Result<u32> {
+    let bytes: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| StacyError::Protocol("Malformed peer wire u32 field".to_string()))?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
 pub fn encode_bitfield(bits: &[bool]) -> Vec<u8> {

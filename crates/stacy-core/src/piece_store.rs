@@ -82,6 +82,10 @@ struct StacyControlFile {
     total_length: u64,
     piece_length: u64,
     completed: Vec<bool>,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
 }
 
 /// Coordinates chunk/piece ownership, rarest-first selection, and `.stacy` resume state.
@@ -90,6 +94,8 @@ pub struct PieceStore {
     layout: PieceLayout,
     statuses: Vec<PieceStatus>,
     wanted: Vec<bool>,
+    etag: Option<String>,
+    last_modified: Option<String>,
 }
 
 impl PieceStore {
@@ -100,7 +106,14 @@ impl PieceStore {
             layout,
             statuses: vec![PieceStatus::Missing; n],
             wanted,
+            etag: None,
+            last_modified: None,
         }
+    }
+
+    pub fn set_validators(&mut self, etag: Option<String>, last_modified: Option<String>) {
+        self.etag = etag;
+        self.last_modified = last_modified;
     }
 
     pub fn layout(&self) -> &PieceLayout {
@@ -242,15 +255,20 @@ impl PieceStore {
         Ok(())
     }
 
-    pub fn save_state(&self, path: &Path) -> Result<()> {
+    pub fn encode_state(&self) -> Result<Vec<u8>> {
         let state = StacyControlFile {
             version: 1,
             total_length: self.layout.total_length,
             piece_length: self.layout.piece_length,
             completed: self.bitfield(),
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
         };
-        let json =
-            serde_json::to_vec(&state).map_err(|e| StacyError::Io(std::io::Error::other(e)))?;
+        serde_json::to_vec(&state).map_err(|e| StacyError::Io(std::io::Error::other(e)))
+    }
+
+    pub fn save_state(&self, path: &Path) -> Result<()> {
+        let json = self.encode_state()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -260,12 +278,34 @@ impl PieceStore {
         Ok(())
     }
 
+    pub async fn write_state_async(path: &Path, json: Vec<u8>) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_path = path.with_extension("stacy.tmp");
+        tokio::fs::write(&tmp_path, json).await?;
+        tokio::fs::rename(tmp_path, path).await?;
+        Ok(())
+    }
+
     pub fn load_state(&mut self, path: &Path) -> Result<bool> {
         if !path.exists() {
             return Ok(false);
         }
         let raw = std::fs::read(path)?;
-        let state: StacyControlFile = serde_json::from_slice(&raw)
+        self.apply_state_bytes(&raw)
+    }
+
+    pub async fn load_state_async(&mut self, path: &Path) -> Result<bool> {
+        match tokio::fs::read(path).await {
+            Ok(raw) => self.apply_state_bytes(&raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn apply_state_bytes(&mut self, raw: &[u8]) -> Result<bool> {
+        let state: StacyControlFile = serde_json::from_slice(raw)
             .map_err(|e| StacyError::Config(format!("Invalid .stacy resume file: {e}")))?;
         if state.total_length != self.layout.total_length
             || state.piece_length != self.layout.piece_length
@@ -274,6 +314,16 @@ impl PieceStore {
             return Err(StacyError::Config(
                 "Resume control file metadata does not match target".to_string(),
             ));
+        }
+        if let (Some(expected), Some(saved)) = (&self.etag, &state.etag)
+            && expected != saved
+        {
+            return Ok(false);
+        }
+        if let (Some(expected), Some(saved)) = (&self.last_modified, &state.last_modified)
+            && expected != saved
+        {
+            return Ok(false);
         }
         for (idx, done) in state.completed.into_iter().enumerate() {
             if done {
@@ -285,5 +335,9 @@ impl PieceStore {
 
     pub fn remove_state(path: &Path) {
         let _ = std::fs::remove_file(path);
+    }
+
+    pub async fn remove_state_async(path: &Path) {
+        let _ = tokio::fs::remove_file(path).await;
     }
 }

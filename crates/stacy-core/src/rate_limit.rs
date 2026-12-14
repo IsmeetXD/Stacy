@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// Asynchronous token-bucket rate limiter (`bytes_per_sec == 0` means unlimited).
-/// Supports lock-free dynamic rate updates via `set_rate`.
+/// Supports lock-free dynamic rate updates via `set_rate` and optional parent global limiters.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     inner: Arc<Mutex<BucketState>>,
     bytes_per_sec: Arc<AtomicU64>,
+    parent: Option<Arc<RateLimiter>>,
 }
 
 #[derive(Debug)]
@@ -24,6 +25,14 @@ impl RateLimiter {
     }
 
     pub fn new(bytes_per_sec: u64) -> Self {
+        Self::new_inner(bytes_per_sec, None)
+    }
+
+    pub fn with_parent(bytes_per_sec: u64, parent: RateLimiter) -> Self {
+        Self::new_inner(bytes_per_sec, Some(Arc::new(parent)))
+    }
+
+    fn new_inner(bytes_per_sec: u64, parent: Option<Arc<RateLimiter>>) -> Self {
         let cap = if bytes_per_sec == 0 {
             0.0
         } else {
@@ -36,6 +45,7 @@ impl RateLimiter {
                 last_refill: Instant::now(),
             })),
             bytes_per_sec: Arc::new(AtomicU64::new(bytes_per_sec)),
+            parent,
         }
     }
 
@@ -57,6 +67,13 @@ impl RateLimiter {
     }
 
     pub async fn acquire(&self, bytes: usize) {
+        self.acquire_local(bytes).await;
+        if let Some(ref parent) = self.parent {
+            parent.acquire_local(bytes).await;
+        }
+    }
+
+    async fn acquire_local(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }

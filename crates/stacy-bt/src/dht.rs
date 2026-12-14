@@ -29,6 +29,33 @@ pub struct DhtDiscovery {
 }
 
 impl DhtDiscovery {
+    pub async fn load_or_new_async() -> Self {
+        if let Some(path) = dht_cache_path()
+            && let Ok(raw) = tokio::fs::read(&path).await
+            && let Ok(state) = serde_json::from_slice::<PersistedDhtState>(&raw)
+            && let Ok(id_bytes) = hex::decode(&state.node_id_hex)
+            && id_bytes.len() == 20
+        {
+            let mut node_id = [0u8; 20];
+            node_id.copy_from_slice(&id_bytes);
+            let known_nodes = state
+                .nodes
+                .into_iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                .collect();
+            return Self {
+                node_id,
+                known_nodes,
+            };
+        }
+        let mut node_id = [0u8; 20];
+        rand::rng().fill(&mut node_id);
+        Self {
+            node_id,
+            known_nodes: Vec::new(),
+        }
+    }
+
     pub fn load_or_new() -> Self {
         if let Some(path) = dht_cache_path()
             && let Ok(raw) = std::fs::read(&path)
@@ -53,6 +80,27 @@ impl DhtDiscovery {
         Self {
             node_id,
             known_nodes: Vec::new(),
+        }
+    }
+
+    pub async fn save_async(&self) {
+        let Some(path) = dht_cache_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let state = PersistedDhtState {
+            node_id_hex: hex::encode(self.node_id),
+            nodes: self
+                .known_nodes
+                .iter()
+                .take(128)
+                .map(ToString::to_string)
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_vec(&state) {
+            let _ = tokio::fs::write(path, json).await;
         }
     }
 
@@ -199,7 +247,9 @@ impl DhtDiscovery {
                                 r.dict_get(b"nodes6").and_then(|v| v.as_bytes())
                             {
                                 for chunk in nodes6_bytes.as_chunks::<38>().0 {
-                                    let octets: [u8; 16] = chunk[20..36].try_into().unwrap();
+                                    let Ok(octets) = <[u8; 16]>::try_from(&chunk[20..36]) else {
+                                        continue;
+                                    };
                                     let ip = Ipv6Addr::from(octets);
                                     let port = u16::from_be_bytes([chunk[36], chunk[37]]);
                                     if port > 0 {
@@ -222,7 +272,7 @@ impl DhtDiscovery {
             }
         }
 
-        self.save();
+        self.save_async().await;
         Ok(peers)
     }
 }

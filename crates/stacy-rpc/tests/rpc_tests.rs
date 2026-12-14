@@ -472,3 +472,134 @@ async fn reqwest_free_http_post(addr: SocketAddr, body: Value) -> Value {
 // Keep unused imports checked cleanly
 #[allow(dead_code)]
 fn _typecheck(_r: Request<Body>, _s: StatusCode) {}
+
+#[tokio::test]
+async fn test_ws_origin_validation_and_session_id_and_multicall_limits() {
+    let runner = Arc::new(DummyRunner {
+        block_first: AtomicBool::new(false),
+    });
+    let m1 = JobManager::new(runner.clone(), 2);
+    let m2 = JobManager::new(runner, 2);
+
+    let app1 = build_rpc_router(
+        m1,
+        RpcConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: None,
+            default_options: TransferOptions::default(),
+            allow_origin_all: false,
+        },
+    );
+    let app2 = build_rpc_router(
+        m2,
+        RpcConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: None,
+            default_options: TransferOptions::default(),
+            allow_origin_all: true,
+        },
+    );
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l1, app1).await.unwrap();
+    });
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l2, app2).await.unwrap();
+    });
+
+    // 1. WebSocket with foreign Origin rejected when allow_origin_all = false
+    let mut evil_ws = tokio::net::TcpStream::connect(addr1).await.unwrap();
+    let evil_req = format!(
+        "GET /jsonrpc HTTP/1.1\r\nHost: {addr1}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    evil_ws.write_all(evil_req.as_bytes()).await.unwrap();
+    let mut evil_buf = [0u8; 256];
+    let n = evil_ws.read(&mut evil_buf).await.unwrap();
+    let evil_resp = String::from_utf8_lossy(&evil_buf[..n]);
+    assert!(evil_resp.starts_with("HTTP/1.1 403"));
+
+    // 2. WebSocket with matching Origin allowed when allow_origin_all = false
+    let mut same_ws = tokio::net::TcpStream::connect(addr1).await.unwrap();
+    let same_req = format!(
+        "GET /jsonrpc HTTP/1.1\r\nHost: {addr1}\r\nOrigin: http://{addr1}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    same_ws.write_all(same_req.as_bytes()).await.unwrap();
+    let mut same_buf = [0u8; 256];
+    let n = same_ws.read(&mut same_buf).await.unwrap();
+    let same_resp = String::from_utf8_lossy(&same_buf[..n]);
+    assert!(same_resp.starts_with("HTTP/1.1 101"));
+
+    // 3. WebSocket with foreign Origin allowed when allow_origin_all = true
+    let mut cors_ws = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let cors_req = format!(
+        "GET /jsonrpc HTTP/1.1\r\nHost: {addr2}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    cors_ws.write_all(cors_req.as_bytes()).await.unwrap();
+    let mut cors_buf = [0u8; 256];
+    let n = cors_ws.read(&mut cors_buf).await.unwrap();
+    let cors_resp = String::from_utf8_lossy(&cors_buf[..n]);
+    assert!(cors_resp.starts_with("HTTP/1.1 101"));
+
+    // 4. Random per-router session_id
+    let s1 = reqwest_free_http_post(
+        addr1,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "stacy.getSessionInfo", "params": []}),
+    )
+    .await;
+    let s2 = reqwest_free_http_post(
+        addr2,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "stacy.getSessionInfo", "params": []}),
+    )
+    .await;
+    let id1 = s1["result"]["sessionId"].as_str().unwrap();
+    let id2 = s2["result"]["sessionId"].as_str().unwrap();
+    assert!(id1.starts_with("stacy-"));
+    assert_ne!(id1, "stacy-session-1");
+    assert_ne!(id1, id2);
+
+    // 5. Nested system.multicall is rejected
+    let nested = reqwest_free_http_post(
+        addr1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "system.multicall",
+            "params": [[
+                {
+                    "methodName": "system.multicall",
+                    "params": [[{ "methodName": "stacy.getVersion", "params": [] }]]
+                }
+            ]]
+        }),
+    )
+    .await;
+    assert_eq!(nested["result"][0]["code"], -32602);
+
+    // 6. Oversized system.multicall batch is rejected
+    let big_calls: Vec<Value> = (0..65)
+        .map(|_| json!({"methodName": "stacy.getVersion", "params": []}))
+        .collect();
+    let oversized_mc = reqwest_free_http_post(
+        addr1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "system.multicall",
+            "params": [big_calls]
+        }),
+    )
+    .await;
+    assert_eq!(oversized_mc["error"]["code"], -32602);
+
+    // 7. Oversized top-level batch array is rejected
+    let big_batch: Vec<Value> = (0..65)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "stacy.getVersion", "params": []}))
+        .collect();
+    let oversized_batch = reqwest_free_http_post(addr1, Value::Array(big_batch)).await;
+    assert_eq!(oversized_batch["error"]["code"], -32600);
+}

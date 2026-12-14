@@ -43,6 +43,24 @@ impl ProgressHandle {
     }
 
     pub fn with_limits(cancel_rx: watch::Receiver<bool>, max_dl: u64, max_ul: u64) -> Self {
+        Self::with_global_limits(cancel_rx, max_dl, max_ul, None, None)
+    }
+
+    pub fn with_global_limits(
+        cancel_rx: watch::Receiver<bool>,
+        max_dl: u64,
+        max_ul: u64,
+        global_dl: Option<RateLimiter>,
+        global_ul: Option<RateLimiter>,
+    ) -> Self {
+        let dl_limiter = match global_dl {
+            Some(p) => RateLimiter::with_parent(max_dl, p),
+            None => RateLimiter::new(max_dl),
+        };
+        let ul_limiter = match global_ul {
+            Some(p) => RateLimiter::with_parent(max_ul, p),
+            None => RateLimiter::new(max_ul),
+        };
         Self {
             inner: Arc::new(RwLock::new(ProgressInner {
                 total_length: 0,
@@ -59,8 +77,8 @@ impl ProgressHandle {
                 ul_speed: 0,
             })),
             cancel_rx,
-            dl_limiter: RateLimiter::new(max_dl),
-            ul_limiter: RateLimiter::new(max_ul),
+            dl_limiter,
+            ul_limiter,
         }
     }
 
@@ -213,6 +231,8 @@ pub struct JobManager {
     concurrency_sem: Arc<Semaphore>,
     events_tx: broadcast::Sender<RpcEvent>,
     shutdown_notify: Arc<Notify>,
+    global_dl_limiter: RateLimiter,
+    global_ul_limiter: RateLimiter,
 }
 
 impl JobManager {
@@ -226,7 +246,14 @@ impl JobManager {
             concurrency_sem: Arc::new(Semaphore::new(max_concurrent.max(1))),
             events_tx,
             shutdown_notify: Arc::new(Notify::new()),
+            global_dl_limiter: RateLimiter::unlimited(),
+            global_ul_limiter: RateLimiter::unlimited(),
         })
+    }
+
+    pub fn set_global_limits(&self, max_download_limit: u64, max_upload_limit: u64) {
+        self.global_dl_limiter.set_rate(max_download_limit);
+        self.global_ul_limiter.set_rate(max_upload_limit);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<RpcEvent> {
@@ -250,14 +277,16 @@ impl JobManager {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let gid = format!("{id:016x}");
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let progress = ProgressHandle::with_limits(
+        let progress = ProgressHandle::with_global_limits(
             cancel_rx,
             options.max_download_limit,
             options.max_upload_limit,
+            Some(self.global_dl_limiter.clone()),
+            Some(self.global_ul_limiter.clone()),
         );
 
         {
-            let mut jobs = self.jobs.write().expect("jobs lock");
+            let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             jobs.insert(
                 gid.clone(),
                 ManagedJob {
@@ -270,7 +299,10 @@ impl JobManager {
                     generation: 0,
                 },
             );
-            self.order.write().expect("order lock").push(gid.clone());
+            self.order
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(gid.clone());
         }
 
         self.spawn_execution(gid.clone(), spec, options, progress, 0);
@@ -291,7 +323,7 @@ impl JobManager {
                 return;
             };
             {
-                let mut jobs = mgr.jobs.write().expect("jobs lock");
+                let mut jobs = mgr.jobs.write().unwrap_or_else(|e| e.into_inner());
                 let Some(job) = jobs.get_mut(&gid) else {
                     return;
                 };
@@ -314,7 +346,7 @@ impl JobManager {
             drop(permit);
 
             let event_method = {
-                let mut jobs = mgr.jobs.write().expect("jobs lock");
+                let mut jobs = mgr.jobs.write().unwrap_or_else(|e| e.into_inner());
                 let Some(job) = jobs.get_mut(&gid) else {
                     return;
                 };
@@ -357,7 +389,7 @@ impl JobManager {
     }
 
     pub fn pause(&self, gid: &str) -> Result<()> {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get_mut(gid)
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -368,7 +400,7 @@ impl JobManager {
 
     pub fn unpause(self: &Arc<Self>, gid: &str) -> Result<()> {
         let (spec, options, progress, generation) = {
-            let mut jobs = self.jobs.write().expect("jobs lock");
+            let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
             let job = jobs
                 .get_mut(gid)
                 .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -397,7 +429,7 @@ impl JobManager {
     }
 
     pub fn remove(&self, gid: &str) -> Result<()> {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get_mut(gid)
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -407,7 +439,7 @@ impl JobManager {
     }
 
     pub fn pause_all(&self) {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         for job in jobs.values_mut() {
             if matches!(job.status, JobStatus::Active | JobStatus::Waiting) {
                 job.status = JobStatus::Paused;
@@ -418,7 +450,7 @@ impl JobManager {
 
     pub fn unpause_all(self: &Arc<Self>) {
         let to_resume: Vec<String> = {
-            let jobs = self.jobs.read().expect("jobs lock");
+            let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
             jobs.iter()
                 .filter(|(_, j)| j.status == JobStatus::Paused)
                 .map(|(gid, _)| gid.clone())
@@ -430,7 +462,7 @@ impl JobManager {
     }
 
     pub fn remove_download_result(&self, gid: &str) -> Result<()> {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         let Some(job) = jobs.get(gid) else {
             return Err(StacyError::NotFound(gid.to_string()));
         };
@@ -445,25 +477,25 @@ impl JobManager {
         jobs.remove(gid);
         self.order
             .write()
-            .expect("order lock")
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|id| id != gid);
         Ok(())
     }
 
     pub fn purge_download_results(&self) {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         jobs.retain(|_, j| {
             matches!(
                 j.status,
                 JobStatus::Active | JobStatus::Waiting | JobStatus::Paused
             )
         });
-        let mut order = self.order.write().expect("order lock");
+        let mut order = self.order.write().unwrap_or_else(|e| e.into_inner());
         order.retain(|gid| jobs.contains_key(gid));
     }
 
     pub fn job_options(&self, gid: &str) -> Result<TransferOptions> {
-        let jobs = self.jobs.read().expect("jobs lock");
+        let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get(gid)
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -482,7 +514,7 @@ impl JobManager {
         max_download_limit: Option<u64>,
         max_upload_limit: Option<u64>,
     ) -> Result<()> {
-        let mut jobs = self.jobs.write().expect("jobs lock");
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get_mut(gid)
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -498,7 +530,7 @@ impl JobManager {
     }
 
     pub fn tell_status(&self, gid: &str) -> Result<JobSnapshot> {
-        let jobs = self.jobs.read().expect("jobs lock");
+        let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get(gid)
             .ok_or_else(|| StacyError::NotFound(gid.to_string()))?;
@@ -508,8 +540,8 @@ impl JobManager {
     }
 
     pub fn list_by_status(&self, filter: Option<&[JobStatus]>) -> Vec<JobSnapshot> {
-        let jobs = self.jobs.read().expect("jobs lock");
-        let order = self.order.read().expect("order lock");
+        let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
+        let order = self.order.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for gid in order.iter() {
             if let Some(job) = jobs.get(gid)

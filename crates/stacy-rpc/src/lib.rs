@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+
+const MAX_MULTICALL_DEPTH: usize = 1;
+const MAX_BATCH_SIZE: usize = 64;
 
 use axum::Router;
 use axum::extract::State;
@@ -94,6 +99,12 @@ pub fn build_rpc_router(manager: Arc<JobManager>, config: RpcConfig) -> Router {
     )
 }
 
+fn generate_session_id() -> String {
+    let hi = RandomState::new().hash_one(std::process::id());
+    let lo = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64);
+    format!("stacy-{hi:016x}{lo:016x}")
+}
+
 pub fn build_rpc_router_with_shared_options(
     manager: Arc<JobManager>,
     secret: Option<String>,
@@ -105,7 +116,7 @@ pub fn build_rpc_router_with_shared_options(
         secret,
         default_options,
         allow_origin_all,
-        session_id: "stacy-session-1".to_string(),
+        session_id: generate_session_id(),
     };
     Router::new()
         .route("/healthz", get(handle_healthz))
@@ -187,13 +198,45 @@ async fn handle_http_rpc(
     (cors_headers(state.allow_origin_all), axum::Json(body_val))
 }
 
+fn is_ws_origin_allowed(headers: &HeaderMap, allow_origin_all: bool) -> bool {
+    if allow_origin_all {
+        return true;
+    }
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        // Non-browser clients (CLI, curl, native apps) typically omit Origin.
+        return true;
+    };
+    let Ok(origin_str) = origin_val.to_str() else {
+        return false;
+    };
+    let origin_authority = origin_str
+        .strip_prefix("http://")
+        .or_else(|| origin_str.strip_prefix("https://"))
+        .or_else(|| origin_str.strip_prefix("ws://"))
+        .or_else(|| origin_str.strip_prefix("wss://"))
+        .and_then(|rest| rest.split('/').next())
+        .filter(|auth| !auth.is_empty());
+
+    let Some(origin_auth) = origin_authority else {
+        return false;
+    };
+    let Some(host_auth) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin_auth.eq_ignore_ascii_case(host_auth)
+}
+
 async fn handle_ws_rpc(
     State(state): State<RpcState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    if !is_ws_origin_allowed(&headers, state.allow_origin_all) {
+        return (StatusCode::FORBIDDEN, "WebSocket origin not allowed").into_response();
+    }
     let bearer_ok = check_bearer_header(&headers, state.secret.as_deref());
     ws.on_upgrade(move |socket| run_ws_session(socket, state, bearer_ok))
+        .into_response()
 }
 
 async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
@@ -243,17 +286,27 @@ async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
 async fn dispatch_json_payload(state: &RpcState, payload: Value, bearer_ok: bool) -> (Value, bool) {
     match payload {
         Value::Array(items) => {
+            if items.len() > MAX_BATCH_SIZE {
+                return (
+                    json!(JsonRpcResponse::err(
+                        Value::Null,
+                        -32600,
+                        format!("Batch size exceeds limit of {MAX_BATCH_SIZE}")
+                    )),
+                    false,
+                );
+            }
             let mut responses = Vec::with_capacity(items.len());
             let mut any_authed = false;
             for item in items {
-                let (resp, authed) = dispatch_value_tracked(state, item, bearer_ok).await;
+                let (resp, authed) = dispatch_value_tracked(state, item, bearer_ok, 0).await;
                 any_authed |= authed;
                 responses.push(resp);
             }
             (json!(responses), any_authed)
         }
         other => {
-            let (resp, authed) = dispatch_value_tracked(state, other, bearer_ok).await;
+            let (resp, authed) = dispatch_value_tracked(state, other, bearer_ok, 0).await;
             (json!(resp), authed)
         }
     }
@@ -285,6 +338,7 @@ async fn dispatch_value_tracked(
     state: &RpcState,
     raw: Value,
     bearer_ok: bool,
+    depth: usize,
 ) -> (JsonRpcResponse, bool) {
     let req: JsonRpcRequest = match serde_json::from_value(raw) {
         Ok(r) => r,
@@ -319,12 +373,28 @@ async fn dispatch_value_tracked(
     let is_aria2 = req.method.starts_with("aria2.");
 
     if req.method == "system.multicall" {
+        if depth >= MAX_MULTICALL_DEPTH {
+            return (
+                JsonRpcResponse::err(id, -32602, "system.multicall nesting depth exceeded"),
+                false,
+            );
+        }
         let Some(calls) = params.first().and_then(|v| v.as_array()) else {
             return (
                 JsonRpcResponse::err(id, -32602, "Expected calls array for system.multicall"),
                 false,
             );
         };
+        if calls.len() > MAX_BATCH_SIZE {
+            return (
+                JsonRpcResponse::err(
+                    id,
+                    -32602,
+                    format!("system.multicall batch size exceeds limit of {MAX_BATCH_SIZE}"),
+                ),
+                false,
+            );
+        }
         let mut results = Vec::with_capacity(calls.len());
         let mut any_authed = false;
         for (idx, call) in calls.iter().enumerate() {
@@ -348,7 +418,7 @@ async fn dispatch_value_tracked(
                 "params": call_params
             });
             let (sub_resp, authed) =
-                Box::pin(dispatch_value_tracked(state, sub_req, bearer_ok)).await;
+                Box::pin(dispatch_value_tracked(state, sub_req, bearer_ok, depth + 1)).await;
             any_authed |= authed;
             if let Some(err) = sub_resp.error {
                 results.push(json!({"code": err.code, "message": err.message}));
@@ -408,7 +478,11 @@ async fn dispatch_method(
             if uris.is_empty() {
                 return JsonRpcResponse::err(id, -32602, "URIs array cannot be empty");
             }
-            let base_opts = state.default_options.read().expect("opts lock").clone();
+            let base_opts = state
+                .default_options
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let opts = apply_rpc_options(base_opts, params.get(1));
             let spec = if uris.len() == 1 && uris[0].starts_with("magnet:") {
                 JobSpec::Magnet {
@@ -424,7 +498,11 @@ async fn dispatch_method(
             let Some(b64) = params.first().and_then(|v| v.as_str()) else {
                 return JsonRpcResponse::err(id, -32602, "Expected base64 torrent string");
             };
-            let base_opts = state.default_options.read().expect("opts lock").clone();
+            let base_opts = state
+                .default_options
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let opts = apply_rpc_options(base_opts, params.get(2));
             let gid = state.manager.enqueue(
                 JobSpec::TorrentBytes {
@@ -438,7 +516,11 @@ async fn dispatch_method(
             let Some(b64) = params.first().and_then(|v| v.as_str()) else {
                 return JsonRpcResponse::err(id, -32602, "Expected base64 metalink string");
             };
-            let base_opts = state.default_options.read().expect("opts lock").clone();
+            let base_opts = state
+                .default_options
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let opts = apply_rpc_options(base_opts, params.get(1));
             let gid = state.manager.enqueue(
                 JobSpec::MetalinkBytes {
@@ -548,7 +630,11 @@ async fn dispatch_method(
             }
         }
         "getGlobalOption" => {
-            let opts = state.default_options.read().expect("opts lock").clone();
+            let opts = state
+                .default_options
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             JsonRpcResponse::ok(id, format_options_map(&opts))
         }
         "tellActive" => {
@@ -639,10 +725,20 @@ async fn dispatch_method(
         }
         "changeGlobalOption" => {
             let new_opts = {
-                let current = state.default_options.read().expect("opts lock").clone();
+                let current = state
+                    .default_options
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 apply_rpc_options(current, params.first())
             };
-            *state.default_options.write().expect("opts lock") = new_opts;
+            state
+                .manager
+                .set_global_limits(new_opts.max_download_limit, new_opts.max_upload_limit);
+            *state
+                .default_options
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = new_opts;
             JsonRpcResponse::ok(id, Value::String("OK".to_string()))
         }
         "shutdown" | "forceShutdown" => {

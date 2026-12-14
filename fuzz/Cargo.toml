@@ -9,9 +9,13 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+axum = "0.8"
+tokio = { version = "1", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
 stacy-bt = { path = "../crates/stacy-bt" }
 stacy-core = { path = "../crates/stacy-core" }
 stacy-metalink = { path = "../crates/stacy-metalink" }
+stacy-rpc = { path = "../crates/stacy-rpc" }
 
 [workspace]
 
@@ -33,4 +37,14 @@ doc = false
 [[bin]]
 name = "fuzz_http_headers"
 path = "fuzz_targets/fuzz_http_headers.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_magnet_netrc"
+path = "fuzz_targets/fuzz_magnet_netrc.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_jsonrpc"
+path = "fuzz_targets/fuzz_jsonrpc.rs"
 doc = false
