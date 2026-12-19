@@ -27,6 +27,7 @@ pub(crate) fn install_shutdown_signals(manager: Arc<JobManager>) {
 pub(crate) fn install_sighup_reload(
     cfg_path: Option<PathBuf>,
     shared_opts: Arc<RwLock<TransferOptions>>,
+    manager: Arc<JobManager>,
     cli: Cli,
 ) {
     #[cfg(unix)]
@@ -37,12 +38,20 @@ pub(crate) fn install_sighup_reload(
                 while hup.recv().await.is_some() {
                     if let Ok(cfg) = load_file_config(&path) {
                         let mut fresh = TransferOptions::default();
-                        apply_file_config(&mut fresh, &cfg);
-                        if apply_cli_overrides(&mut fresh, &cli).is_ok()
-                            && let Ok(mut guard) = shared_opts.write()
+                        if apply_file_config(&mut fresh, &cfg).is_ok()
+                            && apply_cli_overrides(&mut fresh, &cli).is_ok()
                         {
-                            *guard = fresh;
-                            tracing::info!("Reloaded stacy configuration from {}", path.display());
+                            manager.set_global_limits(
+                                fresh.max_download_limit,
+                                fresh.max_upload_limit,
+                            );
+                            if let Ok(mut guard) = shared_opts.write() {
+                                *guard = fresh;
+                                tracing::info!(
+                                    "Reloaded stacy configuration from {}",
+                                    path.display()
+                                );
+                            }
                         }
                     }
                 }
@@ -50,5 +59,5 @@ pub(crate) fn install_sighup_reload(
         });
     }
     #[cfg(not(unix))]
-    let _ = (cfg_path, shared_opts, cli);
+    let _ = (cfg_path, shared_opts, manager, cli);
 }

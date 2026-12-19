@@ -43,19 +43,20 @@ pub struct MetalinkDocument {
 
 pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut files = Vec::new();
     let mut cur_file: Option<MetalinkFile> = None;
     let mut in_pieces = false;
     let mut cur_pieces_algo: Option<HashAlgorithm> = None;
     let mut cur_pieces_len: u64 = 0;
-    let mut cur_pieces_hashes: Vec<Checksum> = Vec::new();
+    let mut cur_pieces_hashes: Vec<(Option<usize>, Checksum)> = Vec::new();
 
     let mut cur_hash_algo: Option<HashAlgorithm> = None;
+    let mut cur_hash_piece_idx: Option<usize> = None;
     let mut cur_url: Option<MetalinkUrl> = None;
     let mut cur_metaurl: Option<MetalinkMetaUrl> = None;
     let mut active_tag = String::new();
+    let mut cur_text = String::new();
 
     let mut buf = Vec::new();
     loop {
@@ -63,6 +64,7 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
             Ok(Event::Start(e)) => {
                 let local = local_name(e.name().as_ref());
                 active_tag = local.clone();
+                cur_text.clear();
                 match local.as_str() {
                     "file" => {
                         let name = attr_str(&e, "name").ok_or_else(|| {
@@ -90,6 +92,8 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                     "hash" => {
                         cur_hash_algo =
                             attr_str(&e, "type").and_then(|t| HashAlgorithm::from_name(&t));
+                        cur_hash_piece_idx =
+                            attr_str(&e, "piece").and_then(|s| s.parse::<usize>().ok());
                     }
                     "url" => {
                         let location = attr_str(&e, "location").map(|s| s.to_ascii_lowercase());
@@ -131,43 +135,44 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                 }
             }
             Ok(Event::Text(e)) => {
-                let text = e.as_ref().trim().to_string();
-                if text.is_empty() {
-                    continue;
+                if !active_tag.is_empty() {
+                    cur_text.push_str(e.as_ref());
                 }
-                match active_tag.as_str() {
+            }
+            Ok(Event::CData(e)) => {
+                if !active_tag.is_empty() {
+                    cur_text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if !active_tag.is_empty() {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        cur_text.push(ch);
+                    } else {
+                        match e.as_ref() {
+                            "amp" => cur_text.push('&'),
+                            "lt" => cur_text.push('<'),
+                            "gt" => cur_text.push('>'),
+                            "quot" => cur_text.push('"'),
+                            "apos" => cur_text.push('\''),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_name(e.name().as_ref());
+                let text = cur_text.trim().to_string();
+                cur_text.clear();
+                match local.as_str() {
                     "size" => {
-                        if let Some(f) = cur_file.as_mut()
+                        if !text.is_empty()
+                            && let Some(f) = cur_file.as_mut()
                             && let Ok(sz) = text.parse::<u64>()
                         {
                             f.size = Some(sz);
                         }
                     }
-                    "hash" => {
-                        if in_pieces {
-                            if let Some(algo) = cur_pieces_algo.or(cur_hash_algo) {
-                                cur_pieces_hashes.push(Checksum::new(algo, text));
-                            }
-                        } else if let (Some(f), Some(algo)) = (cur_file.as_mut(), cur_hash_algo) {
-                            f.hashes.push(Checksum::new(algo, text));
-                        }
-                    }
-                    "url" => {
-                        if let Some(u) = cur_url.as_mut() {
-                            u.url.push_str(&text);
-                        }
-                    }
-                    "metaurl" => {
-                        if let Some(mu) = cur_metaurl.as_mut() {
-                            mu.url.push_str(&text);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                let local = local_name(e.name().as_ref());
-                match local.as_str() {
                     "file" => {
                         if let Some(mut f) = cur_file.take() {
                             f.hashes.sort_by(|a, b| {
@@ -175,6 +180,7 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                                     .strength_rank()
                                     .cmp(&a.algorithm.strength_rank())
                             });
+                            f.metaurls.sort_by_key(|m| m.priority);
                             files.push(f);
                         }
                     }
@@ -183,35 +189,57 @@ pub fn parse_metalink(xml: &str) -> Result<MetalinkDocument> {
                             && cur_pieces_len > 0
                             && !cur_pieces_hashes.is_empty()
                         {
+                            let mut items = std::mem::take(&mut cur_pieces_hashes);
+                            if items.iter().all(|(idx, _)| idx.is_some()) {
+                                items.sort_by_key(|(idx, _)| idx.unwrap_or(0));
+                            }
                             f.pieces = Some(MetalinkPieces {
                                 length: cur_pieces_len,
                                 algorithm: algo,
-                                hashes: std::mem::take(&mut cur_pieces_hashes),
+                                hashes: items.into_iter().map(|(_, cs)| cs).collect(),
                             });
                         }
                         in_pieces = false;
                         cur_pieces_algo = None;
                     }
                     "hash" => {
+                        if !text.is_empty() {
+                            if in_pieces {
+                                if let Some(algo) = cur_pieces_algo.or(cur_hash_algo) {
+                                    cur_pieces_hashes
+                                        .push((cur_hash_piece_idx, Checksum::new(algo, text)));
+                                }
+                            } else if let (Some(f), Some(algo)) = (cur_file.as_mut(), cur_hash_algo)
+                            {
+                                f.hashes.push(Checksum::new(algo, text));
+                            }
+                        }
                         cur_hash_algo = None;
+                        cur_hash_piece_idx = None;
                     }
                     "url" => {
-                        if let (Some(f), Some(mut u)) = (cur_file.as_mut(), cur_url.take())
-                            && !u.url.is_empty()
-                        {
-                            if u.protocol.is_none()
-                                && let Ok(parsed) = url::Url::parse(&u.url)
-                            {
-                                u.protocol = Some(parsed.scheme().to_ascii_lowercase());
+                        if let (Some(f), Some(mut u)) = (cur_file.as_mut(), cur_url.take()) {
+                            if !text.is_empty() {
+                                u.url = text;
                             }
-                            f.urls.push(u);
+                            if !u.url.is_empty() {
+                                if u.protocol.is_none()
+                                    && let Ok(parsed) = url::Url::parse(&u.url)
+                                {
+                                    u.protocol = Some(parsed.scheme().to_ascii_lowercase());
+                                }
+                                f.urls.push(u);
+                            }
                         }
                     }
                     "metaurl" => {
-                        if let (Some(f), Some(mu)) = (cur_file.as_mut(), cur_metaurl.take())
-                            && !mu.url.is_empty()
-                        {
-                            f.metaurls.push(mu);
+                        if let (Some(f), Some(mut mu)) = (cur_file.as_mut(), cur_metaurl.take()) {
+                            if !text.is_empty() {
+                                mu.url = text;
+                            }
+                            if !mu.url.is_empty() {
+                                f.metaurls.push(mu);
+                            }
                         }
                     }
                     _ => {}

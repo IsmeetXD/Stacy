@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use stacy_core::{
-    Checksum, FileSpan, HashAlgorithm, PieceLayout, Result, StacyError, sanitize_filename,
+    Checksum, FileSpan, HashAlgorithm, PieceLayout, Result, StacyError, sanitize_path_segment,
     sanitize_relative_path, sha1_raw,
 };
 
@@ -185,7 +185,7 @@ fn parse_from_info(
         .dict_get(b"name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| StacyError::Bencode("Torrent info missing 'name'".to_string()))?;
-    let name = sanitize_filename(raw_name)?;
+    let name = sanitize_path_segment(raw_name)?;
 
     let piece_length = info
         .dict_get(b"piece length")
@@ -213,8 +213,14 @@ fn parse_from_info(
 
     let mut files = Vec::new();
     let mut total_length = 0u64;
+    let mut seen_paths = HashSet::new();
 
     if let Some(file_list) = info.dict_get(b"files").and_then(|v| v.as_list()) {
+        if file_list.is_empty() {
+            return Err(StacyError::Bencode(
+                "Multi-file torrent has empty 'files' list".to_string(),
+            ));
+        }
         for (idx, entry) in file_list.iter().enumerate() {
             let len = entry
                 .dict_get(b"length")
@@ -226,14 +232,25 @@ fn parse_from_info(
                 .dict_get(b"path")
                 .and_then(|v| v.as_list())
                 .ok_or_else(|| StacyError::Bencode("File entry missing path".to_string()))?;
+            if path_parts.is_empty() {
+                return Err(StacyError::Bencode(
+                    "File entry has empty path list".to_string(),
+                ));
+            }
             let mut joined = PathBuf::from(&name);
             for part in path_parts {
                 let s = part
                     .as_str()
                     .ok_or_else(|| StacyError::Bencode("Non-UTF8 path segment".to_string()))?;
-                joined.push(sanitize_filename(s)?);
+                joined.push(sanitize_path_segment(s)?);
             }
             let safe_rel = sanitize_relative_path(&joined.to_string_lossy())?;
+            if !seen_paths.insert(safe_rel.clone()) {
+                return Err(StacyError::InvalidPath(format!(
+                    "Duplicate file path in torrent: {}",
+                    safe_rel.display()
+                )));
+            }
             files.push(TorrentFileEntry {
                 index: idx + 1,
                 relative_path: safe_rel,
@@ -258,6 +275,19 @@ fn parse_from_info(
             offset: 0,
         });
         total_length = len;
+    }
+
+    let expected_pieces = if total_length == 0 {
+        0
+    } else {
+        usize::try_from(total_length.div_ceil(piece_length))
+            .map_err(|_| StacyError::Bencode("Torrent piece count overflow".to_string()))?
+    };
+    if pieces.len() != expected_pieces {
+        return Err(StacyError::Bencode(format!(
+            "Torrent 'pieces' hash count mismatch: expected {expected_pieces}, got {}",
+            pieces.len()
+        )));
     }
 
     Ok(TorrentMeta {

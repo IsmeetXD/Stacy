@@ -45,7 +45,7 @@ pub async fn run_lpd_loop(
             res = socket.recv_from(&mut buf) => {
                 if let Ok((n, from)) = res
                     && let Some(peer_port) = parse_lpd_announce(&buf[..n], &info_hex)
-                    && peer_port != listen_port
+                    && peer_port > 0
                 {
                     let addr = SocketAddr::new(IpAddr::V4(match from.ip() {
                         IpAddr::V4(v4) => v4,

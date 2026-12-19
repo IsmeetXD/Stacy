@@ -3,7 +3,8 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,11 +17,14 @@ use reqwest::{Client, Proxy, StatusCode};
 use stacy_core::{
     Checksum, DiskBackend, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result,
     StacyError, filename_from_url, lookup_default_netrc, lookup_netrc_file, parse_digest_header,
-    sanitize_filename,
+    percent_decode, sanitize_filename,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use url::Url;
+
+static COOKIE_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct HttpProbe {
@@ -79,14 +83,16 @@ fn build_client_with_mode(
 ) -> Result<Client> {
     let mut headers = HeaderMap::new();
     for raw in options.headers {
-        if let Some((k, v)) = raw.split_once(':')
-            && let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
-            )
-        {
-            headers.append(name, val);
-        }
+        let Some((k, v)) = raw.split_once(':') else {
+            return Err(StacyError::Config(format!(
+                "Invalid HTTP header '{raw}', expected 'Name: Value'"
+            )));
+        };
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| StacyError::Config(format!("Invalid HTTP header name '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v.trim())
+            .map_err(|e| StacyError::Config(format!("Invalid HTTP header value for '{k}': {e}")))?;
+        headers.append(name, val);
     }
 
     let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
@@ -266,7 +272,9 @@ async fn probe_once(
         Some(p) => cookies_for_url_async(p, url).await,
         None => None,
     };
-    let mut req = client.head(url.clone());
+    let mut req = client
+        .head(url.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some(auth) = auth_header {
         req = req.header(AUTHORIZATION, auth);
     }
@@ -300,6 +308,19 @@ async fn probe_once(
         };
         ProbeFailure::Transport(msg)
     })?;
+
+    if get_resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        let mut probe = extract_probe(&get_resp);
+        if let Some(cr) = get_resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            probe.total_length = parse_content_range_total(cr);
+        }
+        probe.accept_ranges = false;
+        return Ok(probe);
+    }
 
     if !get_resp.status().is_success() && get_resp.status() != StatusCode::PARTIAL_CONTENT {
         return Err(ProbeFailure::HttpStatus {
@@ -440,7 +461,10 @@ async fn send_range_request(
         )))
     })?;
 
-    if resp.status() != StatusCode::PARTIAL_CONTENT && !(start == 0 && resp.status().is_success()) {
+    let is_valid_full_200 = start == 0
+        && resp.status().is_success()
+        && resp.content_length().is_none_or(|cl| cl == len);
+    if resp.status() != StatusCode::PARTIAL_CONTENT && !is_valid_full_200 {
         return Err(RangeError::HttpStatus {
             retry_after: parse_retry_after(resp.headers()),
             err: StacyError::Protocol(format!(
@@ -506,6 +530,7 @@ async fn stream_range_to_disk(
     piece_offset: u64,
     piece_len: u64,
     written_so_far: &mut u64,
+    reported_so_far: &mut u64,
     options: &stacy_core::TransferOptions,
     disk: &DiskBackend,
     progress: &ProgressHandle,
@@ -543,8 +568,13 @@ async fn stream_range_to_disk(
             ))));
         }
         limiter.acquire(part.len()).await;
-        progress.add_completed_bytes(part.len() as u64);
         received_this_attempt += part.len() as u64;
+        let total_piece_pos = *written_so_far + received_this_attempt;
+        if total_piece_pos > *reported_so_far {
+            let delta = total_piece_pos - *reported_so_far;
+            *reported_so_far = total_piece_pos;
+            progress.add_completed_bytes(delta);
+        }
         write_buf.extend_from_slice(&part);
 
         if write_buf.len() >= WRITE_FLUSH_THRESHOLD {
@@ -581,6 +611,7 @@ async fn send_get_with_retries(
     initial_client: &Client,
     url: &Url,
     options: &stacy_core::TransferOptions,
+    force_identity: bool,
     mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Result<reqwest::Response> {
     let auth_header = resolve_basic_auth(url, options);
@@ -592,6 +623,9 @@ async fn send_get_with_retries(
             return Err(StacyError::Cancelled);
         }
         let mut req = active_client.get(url.clone());
+        if force_identity {
+            req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
         if let Some(ref auth) = auth_header {
             req = req.header(AUTHORIZATION, auth);
         }
@@ -665,7 +699,7 @@ pub async fn download_to_memory_with_client(
     url: &Url,
     options: &stacy_core::TransferOptions,
 ) -> Result<(Vec<u8>, HttpProbe)> {
-    let resp = send_get_with_retries(client, url, options, None).await?;
+    let resp = send_get_with_retries(client, url, options, false, None).await?;
     save_response_cookies_async(&resp, options.save_cookies.as_deref()).await;
     let probe = extract_probe(&resp);
     let data = resp
@@ -774,9 +808,14 @@ pub async fn download_http_with_probe(
 
     if can_segment {
         let total = probe.total_length.expect("checked");
+        let seg_urls: Vec<Url> = if urls.len() == 1 && probe.final_url != urls[0] {
+            vec![probe.final_url.clone(), urls[0].clone()]
+        } else {
+            urls.to_vec()
+        };
         segmented_download(
             &client,
-            urls,
+            &seg_urls,
             &stage_filename,
             &control_path,
             total,
@@ -904,7 +943,7 @@ async fn segmented_download(
         options
             .split
             .min(options.max_connection_per_server.max(1) * urls.len())
-            .max(1)
+            .clamp(1, 64)
     } else {
         1
     };
@@ -922,7 +961,7 @@ async fn segmented_download(
     } else {
         false
     };
-    progress.set_completed_length(store.completed_bytes());
+    progress.set_initial_completed_length(store.completed_bytes());
 
     let disk = DiskBackend::new_with_cache(
         &options.dir,
@@ -989,6 +1028,7 @@ async fn segmented_download(
                 let mut attempt = 0usize;
                 let max_attempts = options.retries.max(urls.len().saturating_sub(1));
                 let mut written_so_far = 0u64;
+                let mut reported_so_far = 0u64;
                 loop {
                     if progress.is_cancelled() {
                         let mut guard = store.lock().await;
@@ -1010,6 +1050,7 @@ async fn segmented_download(
                             offset,
                             len,
                             &mut written_so_far,
+                            &mut reported_so_far,
                             &options,
                             &disk,
                             &progress,
@@ -1129,53 +1170,103 @@ async fn stream_download(
         )));
     }
     let mut cancel_rx = progress.cancel_receiver();
-    let resp = send_get_with_retries(client, url, options, Some(&mut cancel_rx)).await?;
-    if let Some(len) = resp.content_length() {
-        progress.set_total_length(len);
-    }
-    save_response_cookies_async(&resp, options.save_cookies.as_deref()).await;
-
-    let mut file = tokio::fs::File::create(out_path).await?;
-    progress.set_connections(1);
     let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next_chunk = tokio::select! {
-            _ = cancel_rx.changed() => {
+    let mut active_client = client.clone();
+    let mut max_reported = 0u64;
+
+    for attempt in 0..=options.retries {
+        let resp =
+            send_get_with_retries(&active_client, url, options, true, Some(&mut cancel_rx)).await?;
+        let expected_len = resp.content_length();
+        if let Some(len) = expected_len {
+            progress.set_total_length(len);
+        }
+        save_response_cookies_async(&resp, options.save_cookies.as_deref()).await;
+
+        let mut file = tokio::fs::File::create(out_path).await?;
+        progress.set_connections(1);
+        let mut stream = resp.bytes_stream();
+        let mut received = 0u64;
+        let stream_res: Result<()> = loop {
+            let next_chunk = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    progress.set_connections(0);
+                    return Err(StacyError::Cancelled);
+                }
+                c = tokio::time::timeout(io_timeout, stream.next()) => {
+                    match c {
+                        Ok(inner) => inner,
+                        Err(_) => break Err(StacyError::Protocol("HTTP stream stalled".to_string())),
+                    }
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break Ok(());
+            };
+            if progress.is_cancelled() {
                 progress.set_connections(0);
                 return Err(StacyError::Cancelled);
             }
-            c = tokio::time::timeout(io_timeout, stream.next()) => {
-                c.map_err(|_| {
-                    progress.set_connections(0);
-                    StacyError::Protocol("HTTP stream stalled".to_string())
-                })?
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    break Err(StacyError::Protocol(format!(
+                        "Error streaming HTTP body: {e}"
+                    )));
+                }
+            };
+            limiter.acquire(bytes.len()).await;
+            file.write_all(&bytes).await?;
+            received += bytes.len() as u64;
+            if received > max_reported {
+                let delta = received - max_reported;
+                max_reported = received;
+                progress.add_completed_bytes(delta);
             }
         };
-        let Some(chunk) = next_chunk else {
-            break;
-        };
-        if progress.is_cancelled() {
-            progress.set_connections(0);
-            return Err(StacyError::Cancelled);
+
+        progress.set_connections(0);
+        match stream_res {
+            Ok(()) => {
+                if let Some(exp) = expected_len
+                    && received != exp
+                {
+                    let err = StacyError::Protocol(format!(
+                        "Short HTTP body read: expected {exp} bytes, got {received}"
+                    ));
+                    if attempt >= options.retries {
+                        return Err(err);
+                    }
+                } else {
+                    file.flush().await?;
+                    file.sync_data().await?;
+                    return Ok(());
+                }
+            }
+            Err(StacyError::Cancelled) => return Err(StacyError::Cancelled),
+            Err(e) => {
+                if attempt >= options.retries {
+                    return Err(e);
+                }
+            }
         }
-        let bytes =
-            chunk.map_err(|e| StacyError::Protocol(format!("Error streaming HTTP body: {e}")))?;
-        limiter.acquire(bytes.len()).await;
-        file.write_all(&bytes).await?;
-        progress.add_completed_bytes(bytes.len() as u64);
+
+        let delay = compute_retry_delay(attempt + 1, None);
+        tokio::select! {
+            _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
+            _ = tokio::time::sleep(delay) => {}
+        }
+        active_client = build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
     }
-    file.flush().await?;
-    progress.set_connections(0);
-    Ok(())
+    unreachable!("loop always returns when attempt >= options.retries")
 }
 
 fn resolve_basic_auth(url: &Url, options: &stacy_core::TransferOptions) -> Option<String> {
     use base64::Engine as _;
     let (user, pass) = if !url.username().is_empty() {
         (
-            url.username().to_string(),
-            url.password().unwrap_or("").to_string(),
+            percent_decode(url.username()),
+            percent_decode(url.password().unwrap_or("")),
         )
     } else if options.use_netrc
         && let Some(host) = url.host_str()
@@ -1202,24 +1293,31 @@ fn parse_content_range_total(val: &str) -> Option<u64> {
 }
 
 fn parse_content_disposition_filename(val: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
     for part in val.split(';') {
         let p = part.trim();
-        if let Some(raw) = p.strip_prefix("filename*=") {
+        let Some((k_raw, v_raw)) = p.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let raw = v_raw.trim();
+        if key.eq_ignore_ascii_case("filename*") {
             let cleaned = raw
                 .rsplit_once("''")
                 .map_or(raw, |(_, v)| v)
                 .trim_matches('"');
-            if let Ok(name) = sanitize_filename(cleaned) {
+            let decoded = percent_decode(cleaned);
+            if let Ok(name) = sanitize_filename(&decoded) {
                 return Some(name);
             }
-        }
-        if let Some(raw) = p.strip_prefix("filename=")
+        } else if key.eq_ignore_ascii_case("filename")
+            && fallback.is_none()
             && let Ok(name) = sanitize_filename(raw)
         {
-            return Some(name);
+            fallback = Some(name);
         }
     }
-    None
+    fallback
 }
 
 fn parse_duplicate_links(val: &str) -> Vec<String> {
@@ -1254,7 +1352,26 @@ fn cookie_domain_matches(host: &str, domain: &str, include_subdomains: bool) -> 
     }
     include_subdomains
         && host_l.ends_with(&dom_l)
-        && host_l.as_bytes().get(host_l.len() - dom_l.len() - 1) == Some(&b'.')
+        && host_l
+            .len()
+            .checked_sub(dom_l.len() + 1)
+            .and_then(|idx| host_l.as_bytes().get(idx))
+            == Some(&b'.')
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() {
+        return true;
+    }
+    if req_path == cookie_path {
+        return true;
+    }
+    if cookie_path.ends_with('/') {
+        return req_path.starts_with(cookie_path);
+    }
+    req_path
+        .strip_prefix(cookie_path)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 async fn cookies_for_url_async(path: &Path, url: &Url) -> Option<String> {
@@ -1293,7 +1410,7 @@ async fn cookies_for_url_async(path: &Path, url: &Url) -> Option<String> {
         if !cookie_domain_matches(host, domain, include_subdomains) {
             continue;
         }
-        if !cookie_path.is_empty() && !req_path.starts_with(cookie_path) {
+        if !cookie_path_matches(req_path, cookie_path) {
             continue;
         }
         let name = cols[5].trim();
@@ -1547,6 +1664,7 @@ async fn save_response_cookies_async(resp: &reqwest::Response, save_path: Option
     if let Some(parent) = path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
+    let _guard = COOKIE_SAVE_LOCK.lock().await;
     let existing = tokio::fs::read_to_string(path)
         .await
         .unwrap_or_else(|_| "# Netscape HTTP Cookie File\n".to_string());
@@ -1582,11 +1700,23 @@ async fn save_response_cookies_async(resp: &reqwest::Response, save_path: Option
     let mut serialized = out_lines.join("\n");
     serialized.push('\n');
 
-    if tokio::fs::write(path, serialized).await.is_ok() {
+    let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "cookies.txt".to_string());
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+    if tokio::fs::write(&tmp_path, serialized).await.is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+            let _ =
+                tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).await;
         }
+        if tokio::fs::rename(&tmp_path, path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
     }
 }

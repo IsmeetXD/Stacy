@@ -520,3 +520,142 @@ async fn test_set_cookie_attributes_and_dedup() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn test_rfc5987_content_disposition_cookie_path_boundary_and_empty_416() {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_http_edge_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cookie_file = dir.join("cookies.txt");
+    std::fs::write(&cookie_file, "127.0.0.1\tFALSE\t/app\tFALSE\t0\ttok\tv1\n").unwrap();
+
+    let app = Router::new()
+        .route(
+            "/empty",
+            get(|| async { (StatusCode::OK, Vec::<u8>::new()) }).head(|| async {
+                StatusCode::METHOD_NOT_ALLOWED
+            }),
+        )
+        .route(
+            "/empty-range",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key(header::RANGE) {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, "bytes */0")],
+                        Vec::<u8>::new(),
+                    )
+                        .into_response();
+                }
+                (StatusCode::OK, Vec::<u8>::new()).into_response()
+            })
+            .head(|| async { StatusCode::FORBIDDEN }),
+        )
+        .route(
+            "/rfc5987",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"fallback.bin\"; filename*=UTF-8''Preferred%20Name.bin",
+                    )],
+                    b"hello".to_vec(),
+                )
+            })
+            .head(|| async {
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_LENGTH, "5"),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=\"fallback.bin\"; filename*=UTF-8''Preferred%20Name.bin",
+                        ),
+                    ],
+                )
+            }),
+        )
+        .route(
+            "/apple/check",
+            get(|headers: HeaderMap| async move {
+                let c = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (StatusCode::OK, c)
+            }),
+        )
+        .route(
+            "/app/check",
+            get(|headers: HeaderMap| async move {
+                let c = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (StatusCode::OK, c)
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let options = TransferOptions {
+        dir: dir.clone(),
+        load_cookies: Some(cookie_file),
+        ..Default::default()
+    };
+
+    // Cookie path `/app` must NOT match `/apple/check`, MUST match `/app/check`.
+    let (apple_body, _) = stacy_http::download_to_memory(
+        &Url::parse(&format!("http://{addr}/apple/check")).unwrap(),
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(apple_body).unwrap(), "");
+
+    let (app_body, _) = stacy_http::download_to_memory(
+        &Url::parse(&format!("http://{addr}/app/check")).unwrap(),
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(app_body).unwrap(), "tok=v1");
+
+    // 0-byte file with HEAD=403 + Range 0-0 -> 416 bytes */0
+    let (_tx, rx) = watch::channel(false);
+    let out = download_http(
+        &[Url::parse(&format!("http://{addr}/empty-range")).unwrap()],
+        &options,
+        &ProgressHandle::new(rx),
+        false,
+    )
+    .await
+    .unwrap();
+    let out_path = out.output_path.unwrap();
+    assert_eq!(out_path.file_name().unwrap(), "empty-range");
+    assert_eq!(std::fs::read(&out_path).unwrap().len(), 0);
+
+    // RFC 5987 filename*= takes precedence over filename= and decodes percent-encoding
+    let (_tx2, rx2) = watch::channel(false);
+    let out2 = download_http(
+        &[Url::parse(&format!("http://{addr}/rfc5987")).unwrap()],
+        &options,
+        &ProgressHandle::new(rx2),
+        false,
+    )
+    .await
+    .unwrap();
+    let out_path2 = out2.output_path.unwrap();
+    assert_eq!(out_path2.file_name().unwrap(), "Preferred Name.bin");
+    assert_eq!(std::fs::read(&out_path2).unwrap(), b"hello");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

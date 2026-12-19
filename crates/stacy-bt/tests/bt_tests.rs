@@ -495,3 +495,55 @@ fn test_ut_pex_roundtrip_v4_and_v6() {
         _ => panic!("expected Extended message"),
     }
 }
+
+#[test]
+fn test_metainfo_rejects_truncated_pieces_traversal_and_duplicates() {
+    // 1. Truncated pieces hash count (length needs 2 pieces, only 1 hash provided)
+    let mut bad_pieces_info = BTreeMap::new();
+    bad_pieces_info.insert(b"length".to_vec(), BVal::Int(32 * 1024));
+    bad_pieces_info.insert(b"name".to_vec(), BVal::Bytes(b"bad.bin".to_vec()));
+    bad_pieces_info.insert(b"piece length".to_vec(), BVal::Int(16 * 1024));
+    bad_pieces_info.insert(b"pieces".to_vec(), BVal::Bytes(vec![0u8; 20]));
+    let mut bad_root = BTreeMap::new();
+    bad_root.insert(b"info".to_vec(), BVal::Dict(bad_pieces_info));
+    assert!(TorrentMeta::from_bytes(&BVal::Dict(bad_root).encode()).is_err());
+
+    // 2. Path traversal segment in multi-file torrent
+    let mut trav_file = BTreeMap::new();
+    trav_file.insert(b"length".to_vec(), BVal::Int(10));
+    trav_file.insert(
+        b"path".to_vec(),
+        BVal::List(vec![BVal::Bytes(b"../evil".to_vec())]),
+    );
+    let mut trav_info = BTreeMap::new();
+    trav_info.insert(b"name".to_vec(), BVal::Bytes(b"bundle".to_vec()));
+    trav_info.insert(b"piece length".to_vec(), BVal::Int(16 * 1024));
+    trav_info.insert(b"pieces".to_vec(), BVal::Bytes(vec![0u8; 20]));
+    trav_info.insert(b"files".to_vec(), BVal::List(vec![BVal::Dict(trav_file)]));
+    let mut trav_root = BTreeMap::new();
+    trav_root.insert(b"info".to_vec(), BVal::Dict(trav_info));
+    assert!(TorrentMeta::from_bytes(&BVal::Dict(trav_root).encode()).is_err());
+
+    // 3. Duplicate file path in multi-file torrent
+    let mut f1 = BTreeMap::new();
+    f1.insert(b"length".to_vec(), BVal::Int(5));
+    f1.insert(
+        b"path".to_vec(),
+        BVal::List(vec![BVal::Bytes(b"dup.bin".to_vec())]),
+    );
+    let mut dup_info = BTreeMap::new();
+    dup_info.insert(b"name".to_vec(), BVal::Bytes(b"bundle".to_vec()));
+    dup_info.insert(b"piece length".to_vec(), BVal::Int(16 * 1024));
+    dup_info.insert(b"pieces".to_vec(), BVal::Bytes(vec![0u8; 20]));
+    dup_info.insert(
+        b"files".to_vec(),
+        BVal::List(vec![BVal::Dict(f1.clone()), BVal::Dict(f1)]),
+    );
+    let mut dup_root = BTreeMap::new();
+    dup_root.insert(b"info".to_vec(), BVal::Dict(dup_info));
+    assert!(TorrentMeta::from_bytes(&BVal::Dict(dup_root).encode()).is_err());
+
+    // 4. Non-canonical bencode length prefix rejected
+    assert!(stacy_bt::decode(b"+3:abc").is_err());
+    assert!(stacy_bt::decode(b"03:abc").is_err());
+}

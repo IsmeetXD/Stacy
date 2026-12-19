@@ -6,7 +6,7 @@ use stacy_core::{
     AllocationMode, BoxFuture, Checksum, DiskBackend, FileSpan, HashAlgorithm, JobManager,
     JobRunner, JobSpec, JobStatus, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result,
     TransferOptions, hash_bytes, lookup_netrc_file, parse_digest_header, parse_netrc,
-    parse_speed_limit, sanitize_filename, sanitize_relative_path,
+    parse_speed_limit, sanitize_filename, sanitize_path_segment, sanitize_relative_path,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -267,4 +267,122 @@ async fn test_piece_store_validator_invalidation_and_global_rate_limit() {
     assert!(start.elapsed() >= std::time::Duration::from_millis(350));
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_write_cache_overlapping_out_of_order_and_none_alloc() {
+    let dir = temp_dir("cache_overlap");
+    let spans = vec![FileSpan {
+        relative_path: PathBuf::from("overlap.bin"),
+        length: 256,
+        offset: 0,
+        selected: true,
+    }];
+    let disk = DiskBackend::new_with_cache(&dir, &spans, 4, false, 4096).unwrap();
+    disk.prepare(AllocationMode::None, true, false).unwrap();
+
+    // Write 150..170 first, then overwrite 100..200. Stale bytes at 150..170 MUST NOT resurface.
+    disk.write_at(150, &[0x11u8; 20]).unwrap();
+    disk.write_at(100, &[0x22u8; 100]).unwrap();
+    // Overwrite inner range 120..140, and straddling edges 90..110 and 190..210.
+    disk.write_at(120, &[0x33u8; 20]).unwrap();
+    disk.write_at(90, &[0x44u8; 20]).unwrap();
+    disk.write_at(190, &[0x55u8; 20]).unwrap();
+
+    assert_eq!(disk.cached_bytes(), 120); // [90..210) == 120 bytes exact
+
+    // Read directly from cache before flush (file on disk is still 0 bytes under AllocationMode::None)
+    let got_cached = disk.read_at(90, 120).unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&[0x44u8; 20]); // 90..110
+    expected.extend_from_slice(&[0x22u8; 10]); // 110..120
+    expected.extend_from_slice(&[0x33u8; 20]); // 120..140
+    expected.extend_from_slice(&[0x22u8; 50]); // 140..190
+    expected.extend_from_slice(&[0x55u8; 20]); // 190..210
+    assert_eq!(got_cached, expected);
+
+    disk.flush().unwrap();
+    assert_eq!(disk.cached_bytes(), 0);
+    assert_eq!(disk.read_at(90, 120).unwrap(), expected);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_piece_store_truncated_hashes_and_endgame_exclusion() {
+    let layout = PieceLayout {
+        total_length: 12,
+        piece_length: 4,
+        piece_hashes: vec![Checksum::new(
+            HashAlgorithm::Sha1,
+            hash_bytes(HashAlgorithm::Sha1, b"0123"),
+        )],
+        files: vec![FileSpan {
+            relative_path: PathBuf::from("x.bin"),
+            length: 12,
+            offset: 0,
+            selected: true,
+        }],
+    };
+    let mut store = PieceStore::new(layout);
+    // Piece 1 lacks a hash even though piece_hashes is non-empty -> must fail!
+    assert!(store.verify_piece_data(1, b"4567").is_err());
+
+    // Endgame exclusion skips already-in-flight pieces on this peer.
+    let rarity = vec![1, 1, 1];
+    let peer_have = vec![true, true, true];
+    store.mark_in_flight(0);
+    store.mark_in_flight(1);
+    store.mark_verified(2);
+    let claimed = store.claim_for_peer_excluding(&peer_have, &rarity, true, &[0]);
+    assert_eq!(claimed.map(|(i, _, _)| i), Some(1));
+
+    // Strict segment & checksum validation
+    assert!(sanitize_path_segment("../evil").is_err());
+    assert!(sanitize_path_segment("a/b").is_err());
+    assert!(sanitize_relative_path("bad\nname").is_err());
+    assert!(Checksum::parse("sha-256=deadbeef").is_err());
+}
+
+#[tokio::test]
+async fn test_job_manager_unpause_keeps_global_rate_limiter() {
+    struct CountingRunner;
+    impl JobRunner for CountingRunner {
+        fn run_job(
+            &self,
+            _spec: JobSpec,
+            _options: TransferOptions,
+            progress: ProgressHandle,
+        ) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async move {
+                let mut rx = progress.cancel_receiver();
+                if !*rx.borrow() {
+                    let lim = progress.dl_limiter();
+                    lim.acquire(16_384).await;
+                    let start = std::time::Instant::now();
+                    lim.acquire(8_192).await;
+                    assert!(
+                        start.elapsed() >= std::time::Duration::from_millis(350),
+                        "global rate limiter must persist across unpause"
+                    );
+                    return Ok(());
+                }
+                let _ = rx.changed().await;
+                Err(stacy_core::StacyError::Cancelled)
+            })
+        }
+    }
+
+    let mgr = JobManager::new(Arc::new(CountingRunner), 2);
+    let gid = mgr.enqueue(
+        JobSpec::Uris {
+            uris: vec!["https://example.com/test.bin".to_string()],
+        },
+        TransferOptions::default(),
+    );
+    mgr.pause(&gid).unwrap();
+    mgr.set_global_limits(16_384, 0);
+    mgr.unpause(&gid).unwrap();
+    let snaps = mgr.wait_all().await;
+    assert_eq!(snaps[0].status, JobStatus::Complete);
 }

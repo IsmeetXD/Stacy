@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// Asynchronous token-bucket rate limiter (`bytes_per_sec == 0` means unlimited).
 /// Supports lock-free dynamic rate updates via `set_rate` and optional parent global limiters.
@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 pub struct RateLimiter {
     inner: Arc<Mutex<BucketState>>,
     bytes_per_sec: Arc<AtomicU64>,
+    rate_changed: Arc<Notify>,
     parent: Option<Arc<RateLimiter>>,
 }
 
@@ -45,6 +46,7 @@ impl RateLimiter {
                 last_refill: Instant::now(),
             })),
             bytes_per_sec: Arc::new(AtomicU64::new(bytes_per_sec)),
+            rate_changed: Arc::new(Notify::new()),
             parent,
         }
     }
@@ -64,6 +66,7 @@ impl RateLimiter {
             guard.capacity = cap;
             guard.tokens = guard.tokens.min(cap);
         }
+        self.rate_changed.notify_waiters();
     }
 
     pub async fn acquire(&self, bytes: usize) {
@@ -90,6 +93,7 @@ impl RateLimiter {
             let wait = {
                 let mut guard = self.inner.lock().await;
                 guard.capacity = cap;
+                guard.tokens = guard.tokens.min(cap);
                 let now = Instant::now();
                 let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
                 guard.tokens = (guard.tokens + elapsed * rate).min(guard.capacity);
@@ -104,29 +108,40 @@ impl RateLimiter {
                     guard.tokens = 0.0;
                 }
                 let needed = remaining.min(guard.capacity);
-                Duration::from_secs_f64((needed / rate).max(0.001))
+                Duration::from_secs_f64((needed / rate).clamp(0.001, 0.25))
             };
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.rate_changed.notified() => {}
+            }
         }
     }
 }
 
-/// Parses human-readable speed limits such as `500K`, `2M`, `1024`.
+/// Parses human-readable speed limits such as `500K`, `2M`, `1G`, `1024`.
 pub fn parse_speed_limit(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() || s == "0" {
         return Some(0);
     }
     let lower = s.to_ascii_lowercase();
-    let (num_part, mul) = if let Some(v) = lower.strip_suffix("k") {
+    let (num_part, mul) = if let Some(v) = lower.strip_suffix("kib") {
         (v, 1024u64)
+    } else if let Some(v) = lower.strip_suffix("mib") {
+        (v, 1024u64 * 1024)
+    } else if let Some(v) = lower.strip_suffix("gib") {
+        (v, 1024u64 * 1024 * 1024)
     } else if let Some(v) = lower.strip_suffix("kb") {
         (v, 1024u64)
-    } else if let Some(v) = lower.strip_suffix("m") {
-        (v, 1024u64 * 1024)
     } else if let Some(v) = lower.strip_suffix("mb") {
         (v, 1024u64 * 1024)
-    } else if let Some(v) = lower.strip_suffix("g") {
+    } else if let Some(v) = lower.strip_suffix("gb") {
+        (v, 1024u64 * 1024 * 1024)
+    } else if let Some(v) = lower.strip_suffix('k') {
+        (v, 1024u64)
+    } else if let Some(v) = lower.strip_suffix('m') {
+        (v, 1024u64 * 1024)
+    } else if let Some(v) = lower.strip_suffix('g') {
         (v, 1024u64 * 1024 * 1024)
     } else {
         (lower.as_str(), 1u64)

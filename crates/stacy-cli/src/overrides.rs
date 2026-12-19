@@ -23,17 +23,13 @@ pub(crate) fn classify_target(target: &str) -> JobSpec {
             uri: target.to_string(),
         };
     }
-    let path = Path::new(target);
+    let path = expand_tilde(Path::new(target));
     if path.exists() {
         if lower.ends_with(".torrent") {
-            return JobSpec::TorrentFile {
-                path: path.to_path_buf(),
-            };
+            return JobSpec::TorrentFile { path };
         }
         if lower.ends_with(".metalink") || lower.ends_with(".meta4") {
-            return JobSpec::MetalinkFile {
-                path: path.to_path_buf(),
-            };
+            return JobSpec::MetalinkFile { path };
         }
     }
     JobSpec::Uris {
@@ -86,10 +82,10 @@ pub(crate) fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stac
         opts.out = Some(o.clone());
     }
     if let Some(s) = cli.split {
-        opts.split = s.max(1);
+        opts.split = s.clamp(1, 64);
     }
     if let Some(x) = cli.max_conn {
-        opts.max_connection_per_server = x.max(1);
+        opts.max_connection_per_server = x.clamp(1, 64);
     }
     if let Some(ref ms) = cli.min_split_size {
         opts.min_split_size = parse_speed_limit(ms).ok_or_else(|| {

@@ -491,14 +491,13 @@ pub(crate) struct Cli {
     #[arg(long = "enable-rpc", help_heading = "JSON-RPC 2.0 Daemon")]
     pub(crate) enable_rpc: bool,
 
-    /// JSON-RPC listen port
+    /// JSON-RPC listen port [default: 6800]
     #[arg(
         long = "rpc-listen-port",
         value_name = "PORT",
-        default_value_t = 6800,
         help_heading = "JSON-RPC 2.0 Daemon"
     )]
-    pub(crate) rpc_listen_port: u16,
+    pub(crate) rpc_listen_port: Option<u16>,
 
     /// Bind RPC server to 0.0.0.0 instead of 127.0.0.1
     #[arg(long = "rpc-listen-all", help_heading = "JSON-RPC 2.0 Daemon")]

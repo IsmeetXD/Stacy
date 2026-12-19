@@ -336,11 +336,13 @@ pub fn decode_ext_handshake(payload: &[u8]) -> Result<ExtHandshakeInfo> {
         info.ut_metadata_id = m
             .dict_get(b"ut_metadata")
             .and_then(|v| v.as_int())
-            .and_then(|v| u8::try_from(v).ok());
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v > 0);
         info.ut_pex_id = m
             .dict_get(b"ut_pex")
             .and_then(|v| v.as_int())
-            .and_then(|v| u8::try_from(v).ok());
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v > 0);
     }
     info.metadata_size = root
         .dict_get(b"metadata_size")

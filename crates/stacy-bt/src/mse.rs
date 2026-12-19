@@ -46,6 +46,14 @@ impl Rc4 {
             *b ^= k;
         }
     }
+
+    pub fn skip(&mut self, count: usize) {
+        for _ in 0..count {
+            self.i = self.i.wrapping_add(1);
+            self.j = self.j.wrapping_add(self.s[self.i as usize]);
+            self.s.swap(self.i as usize, self.j as usize);
+        }
+    }
 }
 
 pub enum PeerStream {
@@ -54,6 +62,9 @@ pub enum PeerStream {
         stream: TcpStream,
         enc: Box<Rc4>,
         dec: Box<Rc4>,
+        pending_read: Vec<u8>,
+        pending_pos: usize,
+        write_scratch: Vec<u8>,
     },
 }
 
@@ -65,7 +76,24 @@ impl AsyncRead for PeerStream {
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Encrypted { stream, dec, .. } => {
+            Self::Encrypted {
+                stream,
+                dec,
+                pending_read,
+                pending_pos,
+                ..
+            } => {
+                if *pending_pos < pending_read.len() {
+                    let avail = &pending_read[*pending_pos..];
+                    let to_copy = avail.len().min(buf.remaining());
+                    buf.put_slice(&avail[..to_copy]);
+                    *pending_pos += to_copy;
+                    if *pending_pos >= pending_read.len() {
+                        pending_read.clear();
+                        *pending_pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 let before = buf.filled().len();
                 let res = Pin::new(stream).poll_read(cx, buf);
                 if let Poll::Ready(Ok(())) = &res {
@@ -88,14 +116,19 @@ impl AsyncWrite for PeerStream {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Encrypted { stream, enc, .. } => {
-                let mut encrypted = buf.to_vec();
+            Self::Encrypted {
+                stream,
+                enc,
+                write_scratch,
+                ..
+            } => {
+                write_scratch.clear();
+                write_scratch.extend_from_slice(buf);
                 let mut snapshot = enc.clone();
-                snapshot.apply(&mut encrypted);
-                match Pin::new(stream).poll_write(cx, &encrypted) {
+                snapshot.apply(write_scratch);
+                match Pin::new(stream).poll_write(cx, write_scratch) {
                     Poll::Ready(Ok(n)) => {
-                        let mut adv = buf[..n].to_vec();
-                        enc.apply(&mut adv);
+                        enc.skip(n);
                         Poll::Ready(Ok(n))
                     }
                     other => other,
@@ -221,27 +254,18 @@ pub async fn negotiate_outbound_mse(
     stream.flush().await?;
 
     // Responder sends: ENCRYPT(VC[8] || crypto_select[4] || len(padD)[2] || padD)
-    // Peer may send padding after yb_bytes before ENCRYPT(VC). Synchronize by scanning up to 512 bytes for encrypted VC.
+    // Peer may send padding after yb_bytes before ENCRYPT(VC). Synchronize by scanning up to 528 bytes for encrypted VC.
     let mut probe_enc_vc = [0u8; 8];
     let mut dec_probe = dec.clone();
     dec_probe.apply(&mut probe_enc_vc);
 
-    let mut window = Vec::with_capacity(528);
-    let mut byte = [0u8; 1];
-    let mut found = false;
-    for _ in 0..528 {
-        stream.read_exact(&mut byte).await?;
-        window.push(byte[0]);
-        if window.len() >= 8 && window[window.len() - 8..] == probe_enc_vc {
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return Err(StacyError::Protocol(
-            "MSE sync failed on responder VC".to_string(),
-        ));
-    }
+    consume_until_pattern(
+        &mut stream,
+        &probe_enc_vc,
+        528,
+        "MSE sync failed on responder VC",
+    )
+    .await?;
     // Advance real dec past VC
     let mut vc_plain = [0u8; 8];
     dec.apply(&mut vc_plain);
@@ -269,7 +293,46 @@ pub async fn negotiate_outbound_mse(
         stream,
         enc: Box::new(enc),
         dec: Box::new(dec),
+        pending_read: Vec::new(),
+        pending_pos: 0,
+        write_scratch: Vec::new(),
     })
+}
+
+async fn consume_until_pattern(
+    stream: &mut TcpStream,
+    pattern: &[u8],
+    max_total_bytes: usize,
+    err_msg: &str,
+) -> Result<()> {
+    let mut consumed = 0usize;
+    let mut window = Vec::with_capacity(max_total_bytes.min(544));
+    let mut peek_buf = [0u8; 544];
+    while consumed < max_total_bytes {
+        let rem = max_total_bytes - consumed;
+        let max_peek = rem.min(peek_buf.len());
+        let peek_len = stream.peek(&mut peek_buf[..max_peek]).await?;
+        if peek_len == 0 {
+            return Err(StacyError::Protocol(err_msg.to_string()));
+        }
+        let prev_len = window.len();
+        window.extend_from_slice(&peek_buf[..peek_len]);
+        let search_start = prev_len.saturating_sub(pattern.len().saturating_sub(1));
+        if let Some(pos) = window[search_start..]
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+        {
+            let match_end_in_window = search_start + pos + pattern.len();
+            let to_consume = match_end_in_window - prev_len;
+            let mut discard = vec![0u8; to_consume];
+            stream.read_exact(&mut discard).await?;
+            return Ok(());
+        }
+        let mut discard = vec![0u8; peek_len];
+        stream.read_exact(&mut discard).await?;
+        consumed += peek_len;
+    }
+    Err(StacyError::Protocol(err_msg.to_string()))
 }
 
 /// Performs an inbound BitTorrent MSE/PSE RC4 handshake.
@@ -288,20 +351,7 @@ pub async fn negotiate_inbound_mse(
     let req1_hash = hash_req(b"req1", &s);
 
     // Scan up to 532 bytes for req1_hash
-    let mut window = Vec::with_capacity(532);
-    let mut byte = [0u8; 1];
-    let mut found = false;
-    for _ in 0..532 {
-        stream.read_exact(&mut byte).await?;
-        window.push(byte[0]);
-        if window.len() >= 20 && window[window.len() - 20..] == req1_hash {
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return Err(StacyError::Protocol("MSE req1 sync failed".to_string()));
-    }
+    consume_until_pattern(&mut stream, &req1_hash, 532, "MSE req1 sync failed").await?;
 
     let mut xor_hash = [0u8; 20];
     stream.read_exact(&mut xor_hash).await?;
@@ -342,11 +392,14 @@ pub async fn negotiate_inbound_mse(
     stream.read_exact(&mut ia_len_buf).await?;
     dec.apply(&mut ia_len_buf);
     let ia_len = u16::from_be_bytes(ia_len_buf) as usize;
-    if ia_len > 0 {
+    let pending_read = if ia_len > 0 {
         let mut ia = vec![0u8; ia_len];
         stream.read_exact(&mut ia).await?;
         dec.apply(&mut ia);
-    }
+        ia
+    } else {
+        Vec::new()
+    };
 
     let mut pe4 = Vec::with_capacity(14);
     pe4.extend_from_slice(&VC);
@@ -360,5 +413,70 @@ pub async fn negotiate_inbound_mse(
         stream,
         enc: Box::new(enc),
         dec: Box::new(dec),
+        pending_read,
+        pending_pos: 0,
+        write_scratch: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn inbound_mse_preserves_initial_payload_ia() {
+        let info_hash = [0x42u8; 20];
+        let initial_payload = b"BitTorrent-IA-Handshake-Payload";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ps = negotiate_inbound_mse(sock, &info_hash).await.unwrap();
+            let mut got = vec![0u8; initial_payload.len()];
+            ps.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (xa, ya_bytes) = dh_keypair();
+        client.write_all(&ya_bytes).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut yb_bytes = [0u8; 96];
+        client.read_exact(&mut yb_bytes).await.unwrap();
+        let s = dh_shared_secret(&xa, &yb_bytes);
+        let (mut enc, mut dec) = derive_keys(&s, &info_hash, true);
+
+        let req1 = hash_req(b"req1", &s);
+        let req2 = hash_req(b"req2", &info_hash);
+        let req3 = hash_req(b"req3", &s);
+        let mut xor = [0u8; 20];
+        for i in 0..20 {
+            xor[i] = req2[i] ^ req3[i];
+        }
+        let mut block = Vec::new();
+        block.extend_from_slice(&VC);
+        block.extend_from_slice(&CRYPTO_RC4.to_be_bytes());
+        block.extend_from_slice(&0u16.to_be_bytes()); // padC
+        block.extend_from_slice(&(initial_payload.len() as u16).to_be_bytes());
+        block.extend_from_slice(initial_payload);
+        enc.apply(&mut block);
+
+        client.write_all(&req1).await.unwrap();
+        client.write_all(&xor).await.unwrap();
+        client.write_all(&block).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut pe4 = [0u8; 14];
+        client.read_exact(&mut pe4).await.unwrap();
+        dec.apply(&mut pe4);
+        assert_eq!(&pe4[..8], &VC);
+
+        let got = server.await.unwrap();
+        assert_eq!(got, initial_payload);
+    }
 }

@@ -123,10 +123,24 @@ async fn announce_http(
             resp.status()
         )));
     }
+    const MAX_TRACKER_BODY: u64 = 2 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|cl| cl > MAX_TRACKER_BODY)
+    {
+        return Err(StacyError::Protocol(
+            "HTTP tracker response exceeds 2 MiB limit".to_string(),
+        ));
+    }
     let body = resp
         .bytes()
         .await
         .map_err(|e| StacyError::Protocol(format!("Failed reading tracker response: {e}")))?;
+    if body.len() as u64 > MAX_TRACKER_BODY {
+        return Err(StacyError::Protocol(
+            "HTTP tracker response exceeds 2 MiB limit".to_string(),
+        ));
+    }
     parse_http_tracker_response(&body)
 }
 
@@ -204,24 +218,36 @@ async fn announce_udp(
     connect_req.extend_from_slice(&0u32.to_be_bytes()); // action = connect
     connect_req.extend_from_slice(&tx_id.to_be_bytes());
 
-    socket.send(&connect_req).await?;
     let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(6), socket.recv(&mut buf))
-        .await
-        .map_err(|_| StacyError::Protocol("UDP tracker connect timeout".to_string()))??;
-    if n < 16 {
-        return Err(StacyError::Protocol(
-            "Short UDP tracker connect response".to_string(),
-        ));
+    let mut conn_id = None;
+    for attempt in 0..3u32 {
+        socket.send(&connect_req).await?;
+        let wait_secs = 3u64 << attempt;
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_secs(wait_secs), socket.recv(&mut buf)).await
+        {
+            if n < 8 {
+                continue;
+            }
+            let action = read_u32_be(&buf[0..4])?;
+            let resp_tx = read_u32_be(&buf[4..8])?;
+            if resp_tx != tx_id {
+                continue;
+            }
+            if action == 3 {
+                let err_msg = String::from_utf8_lossy(&buf[8..n]).to_string();
+                return Err(StacyError::Protocol(format!(
+                    "UDP tracker error: {err_msg}"
+                )));
+            }
+            if action == 0 && n >= 16 {
+                conn_id = Some(read_u64_be(&buf[8..16])?);
+                break;
+            }
+        }
     }
-    let action = read_u32_be(&buf[0..4])?;
-    let resp_tx = read_u32_be(&buf[4..8])?;
-    if action != 0 || resp_tx != tx_id {
-        return Err(StacyError::Protocol(
-            "Invalid UDP tracker connect response".to_string(),
-        ));
-    }
-    let conn_id = read_u64_be(&buf[8..16])?;
+    let conn_id =
+        conn_id.ok_or_else(|| StacyError::Protocol("UDP tracker connect timeout".to_string()))?;
 
     let mut ann_req = Vec::with_capacity(98);
     ann_req.extend_from_slice(&conn_id.to_be_bytes());
@@ -238,20 +264,38 @@ async fn announce_udp(
     ann_req.extend_from_slice(&(-1i32).to_be_bytes()); // num_want = -1
     ann_req.extend_from_slice(&port.to_be_bytes());
 
-    socket.send(&ann_req).await?;
-    let n2 = tokio::time::timeout(Duration::from_secs(6), socket.recv(&mut buf))
-        .await
-        .map_err(|_| StacyError::Protocol("UDP tracker announce timeout".to_string()))??;
-    if n2 < 20 {
-        return Err(StacyError::Protocol(
-            "Short UDP tracker announce response".to_string(),
-        ));
+    let mut n2 = 0usize;
+    let mut got_ann = false;
+    for attempt in 0..3u32 {
+        socket.send(&ann_req).await?;
+        let wait_secs = 3u64 << attempt;
+        if let Ok(Ok(len)) =
+            tokio::time::timeout(Duration::from_secs(wait_secs), socket.recv(&mut buf)).await
+        {
+            if len < 8 {
+                continue;
+            }
+            let ann_action = read_u32_be(&buf[0..4])?;
+            let ann_tx = read_u32_be(&buf[4..8])?;
+            if ann_tx != tx_id2 {
+                continue;
+            }
+            if ann_action == 3 {
+                let err_msg = String::from_utf8_lossy(&buf[8..len]).to_string();
+                return Err(StacyError::Protocol(format!(
+                    "UDP tracker error: {err_msg}"
+                )));
+            }
+            if ann_action == 1 && len >= 20 {
+                n2 = len;
+                got_ann = true;
+                break;
+            }
+        }
     }
-    let ann_action = read_u32_be(&buf[0..4])?;
-    let ann_tx = read_u32_be(&buf[4..8])?;
-    if ann_action != 1 || ann_tx != tx_id2 {
+    if !got_ann {
         return Err(StacyError::Protocol(
-            "Invalid UDP tracker announce response".to_string(),
+            "UDP tracker announce timeout".to_string(),
         ));
     }
     let interval = read_u32_be(&buf[8..12])?.max(30) as u64;

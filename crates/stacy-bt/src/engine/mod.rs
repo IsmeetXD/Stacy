@@ -1,19 +1,21 @@
 mod peer_session;
 mod webseed;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use rand::RngExt;
 use stacy_core::{
     BtEncryptionMode, DiskBackend, PieceStore, ProgressHandle, RateLimiter, Result, StacyError,
     TransferOptions, sha1_raw,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, Semaphore, broadcast, mpsc};
 
 use self::peer_session::{accept_peer_stream, run_peer_session};
 use self::webseed::run_webseed_worker;
@@ -97,22 +99,38 @@ pub async fn fetch_magnet_metadata(
         ));
     }
 
+    let limit = options.bt_max_peers.max(10);
     for pass in 0..2 {
-        for &addr in candidates.iter().take(options.bt_max_peers.max(10)) {
-            if progress.is_cancelled() {
-                return Err(StacyError::Cancelled);
-            }
-            if let Ok(raw_info) =
-                fetch_metadata_from_peer(addr, magnet.info_hash, peer_id, options.timeout_secs)
+        if progress.is_cancelled() {
+            return Err(StacyError::Cancelled);
+        }
+        let sem = Arc::new(Semaphore::new(6));
+        let mut futs = FuturesUnordered::new();
+        for &addr in candidates.iter().take(limit) {
+            let sem_c = Arc::clone(&sem);
+            let ih = magnet.info_hash;
+            let timeout_secs = options.timeout_secs;
+            let trackers = magnet.trackers.clone();
+            let web_seeds = magnet.web_seeds.clone();
+            futs.push(async move {
+                let _permit = sem_c.acquire().await.ok()?;
+                let raw_info = fetch_metadata_from_peer(addr, ih, peer_id, timeout_secs)
                     .await
-                && let Ok(meta) = TorrentMeta::from_info_bytes(
-                    &raw_info,
-                    magnet.info_hash,
-                    magnet.trackers.clone(),
-                    magnet.web_seeds.clone(),
-                )
-            {
-                return Ok(meta);
+                    .ok()?;
+                TorrentMeta::from_info_bytes(&raw_info, ih, trackers, web_seeds).ok()
+            });
+        }
+        let mut cancel_rx = progress.cancel_receiver();
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
+                next = futs.next() => {
+                    match next {
+                        Some(Some(meta)) => return Ok(meta),
+                        Some(None) => continue,
+                        None => break,
+                    }
+                }
             }
         }
         if pass == 0 {
@@ -180,39 +198,47 @@ async fn fetch_metadata_from_peer(
                         write_message(&mut stream, &encode_ut_metadata_request(mid, p)).await?;
                     }
                 }
-            } else if ext_id == 1
-                && let Ok(UtMetadataMsg::Data {
-                    piece,
-                    total_size: tsz,
-                    data,
-                }) = decode_ut_metadata_msg(&payload)
-            {
-                let sz = total_size.unwrap_or(tsz);
-                if sz == 0 || sz > MAX_METADATA_SIZE {
-                    return Err(StacyError::Protocol(format!(
-                        "Invalid ut_metadata size from peer: {sz}"
-                    )));
-                }
-                total_size = Some(sz);
-                let expected = sz.div_ceil(METADATA_PIECE_SIZE);
-                if piece >= expected || data.len() > METADATA_PIECE_SIZE {
-                    continue;
-                }
-                pieces.entry(piece).or_insert(data);
-                if pieces.len() == expected {
-                    let mut raw = Vec::with_capacity(sz);
-                    for p in 0..expected {
-                        if let Some(chunk) = pieces.get(&p) {
-                            raw.extend_from_slice(chunk);
+            } else if ext_id == 1 {
+                match decode_ut_metadata_msg(&payload) {
+                    Ok(UtMetadataMsg::Data {
+                        piece,
+                        total_size: tsz,
+                        data,
+                    }) => {
+                        let sz = total_size.unwrap_or(tsz);
+                        if sz == 0 || sz > MAX_METADATA_SIZE {
+                            return Err(StacyError::Protocol(format!(
+                                "Invalid ut_metadata size from peer: {sz}"
+                            )));
+                        }
+                        total_size = Some(sz);
+                        let expected = sz.div_ceil(METADATA_PIECE_SIZE);
+                        if piece >= expected || data.len() > METADATA_PIECE_SIZE {
+                            continue;
+                        }
+                        pieces.entry(piece).or_insert(data);
+                        if pieces.len() == expected {
+                            let mut raw = Vec::with_capacity(sz);
+                            for p in 0..expected {
+                                if let Some(chunk) = pieces.get(&p) {
+                                    raw.extend_from_slice(chunk);
+                                }
+                            }
+                            raw.truncate(sz);
+                            if sha1_raw(&raw) == info_hash {
+                                return Ok(raw);
+                            }
+                            return Err(StacyError::Protocol(
+                                "Metadata hash mismatch from peer".to_string(),
+                            ));
                         }
                     }
-                    raw.truncate(sz);
-                    if sha1_raw(&raw) == info_hash {
-                        return Ok(raw);
+                    Ok(UtMetadataMsg::Reject { piece }) => {
+                        return Err(StacyError::Protocol(format!(
+                            "Peer rejected metadata piece {piece}"
+                        )));
                     }
-                    return Err(StacyError::Protocol(
-                        "Metadata hash mismatch from peer".to_string(),
-                    ));
+                    _ => {}
                 }
             }
         }
@@ -236,7 +262,8 @@ pub(super) struct SwarmState {
     pub(super) progress: ProgressHandle,
     pub(super) last_save: Instant,
     pub(super) uploaded_bytes: u64,
-    pub(super) active_peers: usize,
+    pub(super) active_peers: Arc<AtomicUsize>,
+    pub(super) peer_slot_freed: Arc<Notify>,
     pub(super) known_peers: Vec<SocketAddr>,
 }
 
@@ -290,7 +317,7 @@ pub async fn download_torrent(
 
     progress.set_info_hash(meta.info_hash_hex());
     progress.set_total_length(store.wanted_bytes());
-    progress.set_completed_length(store.completed_bytes());
+    progress.set_initial_completed_length(store.completed_bytes());
     progress.set_files(
         store
             .layout()
@@ -320,6 +347,8 @@ pub async fn download_torrent(
         ul_limiter.set_rate(options.max_upload_limit);
     }
 
+    let active_peers = Arc::new(AtomicUsize::new(0));
+    let peer_slot_freed = Arc::new(Notify::new());
     let swarm = Arc::new(Mutex::new(SwarmState {
         store,
         rarity: vec![0; num_pieces],
@@ -333,7 +362,8 @@ pub async fn download_torrent(
         progress: progress.clone(),
         last_save: Instant::now(),
         uploaded_bytes: 0,
-        active_peers: 0,
+        active_peers: Arc::clone(&active_peers),
+        peer_slot_freed: Arc::clone(&peer_slot_freed),
         known_peers: Vec::new(),
     }));
 
@@ -351,6 +381,8 @@ pub async fn download_torrent(
     let accept_cancel = progress.cancel_receiver();
     let accept_enc = options.bt_encryption;
     let accept_ih = meta.info_hash;
+    let accept_max_peers = options.bt_max_peers.max(1);
+    let accept_active = Arc::clone(&active_peers);
     let accept_handle = tokio::spawn(async move {
         let mut cancel = accept_cancel;
         loop {
@@ -358,16 +390,14 @@ pub async fn download_torrent(
                 _ = cancel.changed() => break,
                 res = listener.accept() => {
                     if let Ok((stream, addr)) = res {
+                        if accept_active.load(Ordering::Relaxed) >= accept_max_peers {
+                            drop(stream);
+                            continue;
+                        }
                         let s = Arc::clone(&accept_swarm);
                         tokio::spawn(async move {
-                            {
-                                let mut g = s.lock().await;
-                                if g.known_peers.len() < 256 && !g.known_peers.contains(&addr) {
-                                    g.known_peers.push(addr);
-                                }
-                            }
                             if let Ok(peer_stream) = accept_peer_stream(stream, &accept_ih, accept_enc).await {
-                                let _ = run_peer_session(s, peer_stream, false, None).await;
+                                let _ = run_peer_session(s, peer_stream, false, Some(addr), None).await;
                             }
                         });
                     }
@@ -409,77 +439,120 @@ pub async fn download_torrent(
         run_discovery_loop(disc_swarm, disc_opts, listen_port, disc_peer_tx).await;
     });
 
-    // Spawn peer connector coordinator.
+    // Spawn peer connector coordinator with bounded candidate backlog when max_peers is saturated.
     let conn_swarm = Arc::clone(&swarm);
     let max_peers = options.bt_max_peers.max(1);
     let conn_peer_tx = peer_tx.clone();
     let conn_cancel = progress.cancel_receiver();
     let conn_enc = options.bt_encryption;
     let conn_ih = meta.info_hash;
+    let conn_active = Arc::clone(&active_peers);
+    let conn_slot_freed = Arc::clone(&peer_slot_freed);
     let conn_handle = tokio::spawn(async move {
         let in_flight_addrs = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
         let cooldowns = Arc::new(Mutex::new(HashMap::<SocketAddr, Instant>::new()));
+        let mut pending = VecDeque::<SocketAddr>::new();
+        let mut pending_set = HashSet::<SocketAddr>::new();
         let mut cancel = conn_cancel;
+
         loop {
-            tokio::select! {
-                _ = cancel.changed() => break,
-                maybe_addr = peer_rx.recv() => {
-                    let Some(addr) = maybe_addr else { break };
-                    {
-                        let mut active_set = in_flight_addrs.lock().await;
-                        if active_set.contains(&addr) {
-                            continue;
-                        }
-                        let cd_guard = cooldowns.lock().await;
-                        if cd_guard.get(&addr).is_some_and(|until| Instant::now() < *until) {
-                            continue;
-                        }
-                        active_set.insert(addr);
-                    }
-                    let active = conn_swarm.lock().await.active_peers;
-                    if active >= max_peers {
-                        in_flight_addrs.lock().await.remove(&addr);
+            while conn_active.load(Ordering::Relaxed) < max_peers {
+                let Some(addr) = pending.pop_front() else {
+                    break;
+                };
+                pending_set.remove(&addr);
+                {
+                    let mut active_set = in_flight_addrs.lock().await;
+                    if active_set.contains(&addr) {
                         continue;
                     }
-                    let s = Arc::clone(&conn_swarm);
-                    let ptx = conn_peer_tx.clone();
-                    let active_set_c = Arc::clone(&in_flight_addrs);
-                    let cooldowns_c = Arc::clone(&cooldowns);
-                    tokio::spawn(async move {
-                        let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await else {
-                            cooldowns_c.lock().await.insert(addr, Instant::now() + Duration::from_secs(2));
-                            active_set_c.lock().await.remove(&addr);
-                            return;
-                        };
-                        {
-                            let mut g = s.lock().await;
-                            if g.known_peers.len() < 256 && !g.known_peers.contains(&addr) {
-                                g.known_peers.push(addr);
-                            }
-                        }
-                        match conn_enc {
-                            BtEncryptionMode::Disable => {
-                                let _ = run_peer_session(s, PeerStream::Plain(stream), true, Some(ptx)).await;
-                            }
-                            BtEncryptionMode::Require => {
-                                if let Ok(ps) = tokio::time::timeout(Duration::from_secs(6), negotiate_outbound_mse(stream, &conn_ih)).await
-                                    && let Ok(ps) = ps
-                                {
-                                    let _ = run_peer_session(s, ps, true, Some(ptx)).await;
-                                }
-                            }
-                            BtEncryptionMode::Auto => {
-                                if run_peer_session(Arc::clone(&s), PeerStream::Plain(stream), true, Some(ptx.clone())).await.is_err()
-                                    && let Ok(Ok(retry_stream)) = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr)).await
-                                    && let Ok(Ok(ps)) = tokio::time::timeout(Duration::from_secs(6), negotiate_outbound_mse(retry_stream, &conn_ih)).await
-                                {
-                                    let _ = run_peer_session(s, ps, true, Some(ptx)).await;
-                                }
-                            }
-                        }
-                        cooldowns_c.lock().await.insert(addr, Instant::now() + Duration::from_secs(2));
+                    let cd_guard = cooldowns.lock().await;
+                    if cd_guard
+                        .get(&addr)
+                        .is_some_and(|until| Instant::now() < *until)
+                    {
+                        continue;
+                    }
+                    active_set.insert(addr);
+                }
+                let s = Arc::clone(&conn_swarm);
+                let ptx = conn_peer_tx.clone();
+                let active_set_c = Arc::clone(&in_flight_addrs);
+                let cooldowns_c = Arc::clone(&cooldowns);
+                tokio::spawn(async move {
+                    let Ok(Ok(stream)) =
+                        tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(addr))
+                            .await
+                    else {
+                        cooldowns_c
+                            .lock()
+                            .await
+                            .insert(addr, Instant::now() + Duration::from_secs(2));
                         active_set_c.lock().await.remove(&addr);
-                    });
+                        return;
+                    };
+                    match conn_enc {
+                        BtEncryptionMode::Disable => {
+                            let _ = run_peer_session(
+                                s,
+                                PeerStream::Plain(stream),
+                                true,
+                                Some(addr),
+                                Some(ptx),
+                            )
+                            .await;
+                        }
+                        BtEncryptionMode::Require => {
+                            if let Ok(Ok(ps)) = tokio::time::timeout(
+                                Duration::from_secs(6),
+                                negotiate_outbound_mse(stream, &conn_ih),
+                            )
+                            .await
+                            {
+                                let _ = run_peer_session(s, ps, true, Some(addr), Some(ptx)).await;
+                            }
+                        }
+                        BtEncryptionMode::Auto => {
+                            if run_peer_session(
+                                Arc::clone(&s),
+                                PeerStream::Plain(stream),
+                                true,
+                                Some(addr),
+                                Some(ptx.clone()),
+                            )
+                            .await
+                            .is_err()
+                                && let Ok(Ok(retry_stream)) = tokio::time::timeout(
+                                    Duration::from_secs(6),
+                                    TcpStream::connect(addr),
+                                )
+                                .await
+                                && let Ok(Ok(ps)) = tokio::time::timeout(
+                                    Duration::from_secs(6),
+                                    negotiate_outbound_mse(retry_stream, &conn_ih),
+                                )
+                                .await
+                            {
+                                let _ = run_peer_session(s, ps, true, Some(addr), Some(ptx)).await;
+                            }
+                        }
+                    }
+                    cooldowns_c
+                        .lock()
+                        .await
+                        .insert(addr, Instant::now() + Duration::from_secs(2));
+                    active_set_c.lock().await.remove(&addr);
+                });
+            }
+
+            tokio::select! {
+                _ = cancel.changed() => break,
+                _ = conn_slot_freed.notified(), if !pending.is_empty() => {}
+                maybe_addr = peer_rx.recv() => {
+                    let Some(addr) = maybe_addr else { break };
+                    if pending.len() < 512 && pending_set.insert(addr) {
+                        pending.push_back(addr);
+                    }
                 }
             }
         }
@@ -565,6 +638,45 @@ pub async fn download_torrent(
     }
     for h in webseed_handles {
         h.abort();
+    }
+
+    // Notify trackers cleanly that this session stopped (bounded timeout).
+    let (tiers, ih, pid, uploaded, downloaded, wanted) = {
+        let guard = swarm.lock().await;
+        (
+            guard.meta.announce_tiers.clone(),
+            guard.meta.info_hash,
+            guard.peer_id,
+            guard.uploaded_bytes,
+            guard.store.completed_bytes(),
+            guard.store.wanted_bytes(),
+        )
+    };
+    let left = wanted.saturating_sub(downloaded);
+    if !tiers.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            for tier in &tiers {
+                for tr in tier {
+                    if announce_tracker(
+                        tr,
+                        &ih,
+                        &pid,
+                        listen_port,
+                        uploaded,
+                        downloaded,
+                        left,
+                        TrackerEvent::Stopped,
+                        options,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
     }
 
     res
@@ -687,7 +799,7 @@ async fn run_discovery_loop(
 
         let sleep_secs = {
             let g = swarm.lock().await;
-            if !g.store.is_complete() && g.active_peers == 0 {
+            if !g.store.is_complete() && g.active_peers.load(Ordering::Relaxed) == 0 {
                 interval.min(3)
             } else {
                 interval

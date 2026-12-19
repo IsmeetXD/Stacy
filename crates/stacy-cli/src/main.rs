@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cli;
 mod config;
 mod docs;
@@ -10,7 +12,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use stacy_bt::TorrentMeta;
@@ -60,7 +62,8 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     }
 
     let mut options = TransferOptions::default();
-    let mut rpc_port = cli.rpc_listen_port;
+    let mut cfg_rpc_port = None;
+    let mut rpc_listen_all = cli.rpc_listen_all;
     let mut rpc_secret = cli.rpc_secret.clone();
     let mut rpc_allow_origin_all = cli.rpc_allow_origin_all;
     let cfg_path = if cli.no_conf {
@@ -74,11 +77,10 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
 
     if let Some(ref cp) = cfg_path {
         let cfg = load_file_config(cp)?;
-        apply_file_config(&mut options, &cfg);
-        if rpc_port == 6800
-            && let Some(p) = cfg.rpc_listen_port
-        {
-            rpc_port = p;
+        apply_file_config(&mut options, &cfg)?;
+        cfg_rpc_port = cfg.rpc_listen_port;
+        if !rpc_listen_all && let Some(all) = cfg.rpc_listen_all {
+            rpc_listen_all = all;
         }
         if rpc_secret.is_none() {
             rpc_secret = cfg.rpc_secret;
@@ -87,6 +89,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
             rpc_allow_origin_all = cors;
         }
     }
+    let rpc_port = cli.rpc_listen_port.or(cfg_rpc_port).unwrap_or(6800);
 
     if cli.healthcheck {
         return Ok(run_healthcheck(rpc_port).await);
@@ -103,7 +106,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
         return handle_show_files(&targets);
     }
 
-    if targets.is_empty() && !cli.enable_rpc {
+    if targets.is_empty() && cli.torrent_file.is_none() && !cli.enable_rpc {
         eprintln!("No targets specified. Run `stacy --help` for usage.");
         return Ok(2);
     }
@@ -115,7 +118,13 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
         None
     };
 
-    let runner = Arc::new(StacyRunner { hybrid_torrent });
+    let runner = Arc::new(StacyRunner {
+        hybrid_torrent: if targets.is_empty() {
+            None
+        } else {
+            hybrid_torrent.clone()
+        },
+    });
     let manager = JobManager::new(runner, options.max_concurrent_downloads);
     manager.set_global_limits(options.max_download_limit, options.max_upload_limit);
 
@@ -123,7 +132,16 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     install_shutdown_signals(Arc::clone(&manager));
 
     let initial_labels = targets.clone();
-    if cli.torrent_file.is_some() && !targets.is_empty() {
+    if targets.is_empty()
+        && let Some(ref tf) = cli.torrent_file
+    {
+        manager.enqueue(
+            JobSpec::TorrentFile {
+                path: expand_tilde(tf),
+            },
+            options.clone(),
+        );
+    } else if cli.torrent_file.is_some() && !targets.is_empty() {
         manager.enqueue(JobSpec::Uris { uris: targets }, options.clone());
     } else {
         for target in targets {
@@ -133,7 +151,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
     }
 
     if cli.enable_rpc {
-        let host = if cli.rpc_listen_all {
+        let host = if rpc_listen_all {
             "0.0.0.0"
         } else {
             "127.0.0.1"
@@ -142,15 +160,22 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
             .parse()
             .map_err(|e| stacy_core::StacyError::Config(format!("Invalid RPC address: {e}")))?;
         let shared_opts = Arc::new(RwLock::new(options));
-        install_sighup_reload(cfg_path, Arc::clone(&shared_opts), cli.clone());
+        install_sighup_reload(
+            cfg_path,
+            Arc::clone(&shared_opts),
+            Arc::clone(&manager),
+            cli.clone(),
+        );
         serve_rpc_with_shared_options(
-            manager,
+            Arc::clone(&manager),
             bind_addr,
             rpc_secret,
             shared_opts,
             rpc_allow_origin_all,
         )
         .await?;
+        // Wait for active jobs to finish flushing disk cache & .stacy resume state before exiting.
+        let _ = tokio::time::timeout(Duration::from_secs(10), manager.wait_all()).await;
         return Ok(0);
     }
 
@@ -179,6 +204,11 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
                     snap.gid,
                     snap.error_message.as_deref().unwrap_or("unknown error")
                 );
+            }
+        } else if matches!(snap.status, JobStatus::Paused | JobStatus::Removed) {
+            had_error = true;
+            if !cli.json_output && !show_tty_progress {
+                eprintln!("[{}] INTERRUPTED (resume state saved)", snap.gid);
             }
         } else if snap.status == JobStatus::Complete
             && !cli.quiet
@@ -236,9 +266,9 @@ async fn run_healthcheck(port: u16) -> i32 {
 fn handle_show_files(targets: &[String]) -> stacy_core::Result<i32> {
     for target in targets {
         let lower = target.to_ascii_lowercase();
-        let path = Path::new(target);
+        let path = expand_tilde(Path::new(target));
         if lower.ends_with(".torrent") && path.exists() {
-            let bytes = std::fs::read(path)?;
+            let bytes = std::fs::read(&path)?;
             let meta = TorrentMeta::from_bytes(&bytes)?;
             println!(
                 "Torrent: {} (infohash: {})",
@@ -509,6 +539,25 @@ mod tests {
         let c14 =
             Cli::try_parse_from(["stacy", "--healthcheck", "--rpc-listen-port", "6805"]).unwrap();
         assert!(c14.healthcheck);
-        assert_eq!(c14.rpc_listen_port, 6805);
+        assert_eq!(c14.rpc_listen_port, Some(6805));
+
+        // Explicit --rpc-listen-port=6800 overrides stacy.toml rpc_listen_port=7777
+        let c15 =
+            Cli::try_parse_from(["stacy", "--rpc-listen-port", "6800", "--enable-rpc"]).unwrap();
+        assert_eq!(c15.rpc_listen_port.or(Some(7777)).unwrap_or(6800), 6800);
+        let c16 = Cli::try_parse_from(["stacy", "--enable-rpc"]).unwrap();
+        assert_eq!(c16.rpc_listen_port.or(Some(7777)).unwrap_or(6800), 7777);
+
+        let cfg = crate::config::FileConfig {
+            dir: Some(std::path::PathBuf::from("~/Downloads")),
+            split: Some(0),
+            ..Default::default()
+        };
+        let mut opts = TransferOptions::default();
+        crate::config::apply_file_config(&mut opts, &cfg).unwrap();
+        assert_eq!(opts.split, 1);
+        if let Some(home) = stacy_core::home_dir() {
+            assert_eq!(opts.dir, home.join("Downloads"));
+        }
     }
 }

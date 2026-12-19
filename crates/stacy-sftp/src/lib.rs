@@ -12,7 +12,8 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key
 use russh_sftp::client::SftpSession;
 use stacy_core::{
     DiskBackend, PieceLayout, PieceStore, ProgressHandle, Result, StacyError, TransferOptions,
-    filename_from_url, home_dir, lookup_default_netrc, lookup_netrc_file, sanitize_filename,
+    filename_from_url, home_dir, lookup_default_netrc, lookup_netrc_file, percent_decode,
+    sanitize_filename,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use url::Url;
@@ -92,7 +93,8 @@ pub async fn download_sftp(
             url.scheme()
         )));
     }
-    let remote_path = url.path();
+    let remote_path_decoded = percent_decode(url.path());
+    let remote_path = remote_path_decoded.as_str();
     if remote_path.is_empty() || remote_path == "/" {
         return Err(StacyError::Protocol(
             "SFTP URL missing file path".to_string(),
@@ -162,7 +164,7 @@ pub async fn download_sftp(
     } else {
         false
     };
-    progress.set_completed_length(store.completed_bytes());
+    progress.set_initial_completed_length(store.completed_bytes());
 
     let disk = DiskBackend::new_with_cache(
         &options.dir,
@@ -177,7 +179,10 @@ pub async fn download_sftp(
 
     if !store.is_complete() {
         let workers = if total_length >= options.min_split_size && options.split > 1 {
-            options.split.clamp(1, 8)
+            options
+                .split
+                .min(options.max_connection_per_server.max(1))
+                .clamp(1, 8)
         } else {
             1
         };
@@ -185,6 +190,7 @@ pub async fn download_sftp(
         if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
             limiter.set_rate(options.max_download_limit);
         }
+        let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
 
         if workers == 1 {
             let mut remote_file = sftp.open(remote_path).await.map_err(|e| {
@@ -192,6 +198,7 @@ pub async fn download_sftp(
             })?;
 
             let mut last_save = Instant::now();
+            let mut cancel_rx = progress.cancel_receiver();
             progress.set_connections(1);
 
             while let Some((idx, offset, len)) = store.claim_next_missing() {
@@ -202,9 +209,53 @@ pub async fn download_sftp(
                     progress.set_connections(0);
                     return Err(StacyError::Cancelled);
                 }
-                remote_file.seek(std::io::SeekFrom::Start(offset)).await?;
-                let mut buf = vec![0u8; len as usize];
-                remote_file.read_exact(&mut buf).await?;
+                let mut piece_res: Result<Vec<u8>> = Err(StacyError::Protocol(
+                    "SFTP transfer did not execute".to_string(),
+                ));
+                for attempt in 0..=options.retries {
+                    let read_fut = async {
+                        remote_file.seek(std::io::SeekFrom::Start(offset)).await?;
+                        let mut buf = vec![0u8; len as usize];
+                        remote_file.read_exact(&mut buf).await?;
+                        Ok::<Vec<u8>, StacyError>(buf)
+                    };
+                    piece_res = tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            store.mark_missing(idx);
+                            let _ = disk.flush_async().await;
+                            let _ = store.save_state(&control_path);
+                            progress.set_connections(0);
+                            return Err(StacyError::Cancelled);
+                        }
+                        r = tokio::time::timeout(io_timeout, read_fut) => {
+                            r.unwrap_or_else(|_| Err(StacyError::Protocol("SFTP read timed out".to_string())))
+                        }
+                    };
+                    if piece_res.is_ok() || attempt >= options.retries {
+                        break;
+                    }
+                    let backoff = Duration::from_millis((300 * (attempt + 1) as u64).min(3000));
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            store.mark_missing(idx);
+                            let _ = disk.flush_async().await;
+                            let _ = store.save_state(&control_path);
+                            progress.set_connections(0);
+                            return Err(StacyError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+                let buf = match piece_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        store.mark_missing(idx);
+                        let _ = disk.flush_async().await;
+                        let _ = store.save_state(&control_path);
+                        progress.set_connections(0);
+                        return Err(e);
+                    }
+                };
                 limiter.acquire(buf.len()).await;
 
                 disk.write_at_async(offset, buf).await?;
@@ -222,6 +273,7 @@ pub async fn download_sftp(
             let _ = sftp.close().await;
             let store_arc = Arc::new(tokio::sync::Mutex::new(store));
             let last_save = Arc::new(tokio::sync::Mutex::new(Instant::now()));
+            let (abort_tx, _) = tokio::sync::watch::channel(false);
             progress.set_connections(workers);
 
             let mut handles = Vec::with_capacity(workers);
@@ -234,8 +286,12 @@ pub async fn download_sftp(
                 let progress = progress.clone();
                 let control_path = control_path.clone();
                 let last_save = Arc::clone(&last_save);
+                let max_retries = options.retries;
+                let abort_tx_c = abort_tx.clone();
+                let mut abort_rx = abort_tx.subscribe();
 
                 handles.push(tokio::spawn(async move {
+                    let mut cancel_rx = progress.cancel_receiver();
                     let ch = session.channel_open_session().await.map_err(|e| {
                         StacyError::Protocol(format!("SSH channel open failed: {e}"))
                     })?;
@@ -254,23 +310,67 @@ pub async fn download_sftp(
                         if progress.is_cancelled() {
                             return Err(StacyError::Cancelled);
                         }
+                        if *abort_rx.borrow() {
+                            return Ok(());
+                        }
                         let next = store_arc.lock().await.claim_next_missing();
                         let Some((idx, offset, len)) = next else {
                             let _ = worker_sftp.close().await;
                             return Ok(());
                         };
-                        remote_file.seek(std::io::SeekFrom::Start(offset)).await?;
-                        let mut buf = vec![0u8; len as usize];
-                        if let Err(e) = remote_file.read_exact(&mut buf).await {
-                            store_arc.lock().await.mark_missing(idx);
-                            return Err(e.into());
+
+                        let mut piece_res: Result<Vec<u8>> = Err(StacyError::Protocol(
+                            "SFTP worker did not execute".to_string(),
+                        ));
+                        for attempt in 0..=max_retries {
+                            let read_fut = async {
+                                remote_file.seek(std::io::SeekFrom::Start(offset)).await?;
+                                let mut buf = vec![0u8; len as usize];
+                                remote_file.read_exact(&mut buf).await?;
+                                Ok::<Vec<u8>, StacyError>(buf)
+                            };
+                            piece_res = tokio::select! {
+                                _ = cancel_rx.changed() => {
+                                    store_arc.lock().await.mark_missing(idx);
+                                    return Err(StacyError::Cancelled);
+                                }
+                                _ = abort_rx.changed() => {
+                                    store_arc.lock().await.mark_missing(idx);
+                                    return Ok(());
+                                }
+                                r = tokio::time::timeout(io_timeout, read_fut) => {
+                                    r.unwrap_or_else(|_| Err(StacyError::Protocol("SFTP read timed out".to_string())))
+                                }
+                            };
+                            if piece_res.is_ok() || attempt >= max_retries {
+                                break;
+                            }
+                            let backoff =
+                                Duration::from_millis((300 * (attempt + 1) as u64).min(3000));
+                            tokio::select! {
+                                _ = cancel_rx.changed() => {
+                                    store_arc.lock().await.mark_missing(idx);
+                                    return Err(StacyError::Cancelled);
+                                }
+                                _ = abort_rx.changed() => {
+                                    store_arc.lock().await.mark_missing(idx);
+                                    return Ok(());
+                                }
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
                         }
+
+                        let buf = match piece_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                store_arc.lock().await.mark_missing(idx);
+                                let _ = abort_tx_c.send(true);
+                                return Err(e);
+                            }
+                        };
                         limiter.acquire(buf.len()).await;
 
-                        let disk_clone = disk.clone();
-                        tokio::task::spawn_blocking(move || disk_clone.write_at(offset, &buf))
-                            .await
-                            .map_err(|e| StacyError::Io(std::io::Error::other(e)))??;
+                        disk.write_at_async(offset, buf).await?;
 
                         let mut g = store_arc.lock().await;
                         g.mark_verified(idx);
@@ -291,11 +391,13 @@ pub async fn download_sftp(
                     Ok(Err(e)) => {
                         if first_err.is_none() {
                             first_err = Some(e);
+                            let _ = abort_tx.send(true);
                         }
                     }
                     Err(e) => {
                         if first_err.is_none() {
                             first_err = Some(StacyError::Io(std::io::Error::other(e)));
+                            let _ = abort_tx.send(true);
                         }
                     }
                 }
@@ -342,7 +444,9 @@ pub async fn download_sftp_range(
     len: u64,
     options: &TransferOptions,
 ) -> Result<Vec<u8>> {
-    let remote_path = url.path();
+    let remote_path_decoded = percent_decode(url.path());
+    let remote_path = remote_path_decoded.as_str();
+    let timeout = Duration::from_secs(options.timeout_secs.max(1));
     let session = connect_and_auth(url, options).await?;
     let channel = session
         .channel_open_session()
@@ -359,11 +463,16 @@ pub async fn download_sftp_range(
         .open(remote_path)
         .await
         .map_err(|e| StacyError::Protocol(format!("SFTP open failed for {remote_path}: {e}")))?;
-    remote_file.seek(std::io::SeekFrom::Start(start)).await?;
-    let mut buf = vec![0u8; len as usize];
-    remote_file.read_exact(&mut buf).await?;
+    let data = tokio::time::timeout(timeout, async {
+        remote_file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut buf = vec![0u8; len as usize];
+        remote_file.read_exact(&mut buf).await?;
+        Ok::<Vec<u8>, StacyError>(buf)
+    })
+    .await
+    .map_err(|_| StacyError::Protocol("SFTP range read timed out".to_string()))??;
     let _ = sftp.close().await;
-    Ok(buf)
+    Ok(data)
 }
 
 async fn connect_and_auth(
@@ -392,17 +501,23 @@ async fn connect_and_auth(
         .map_err(|e| StacyError::Protocol(format!("SSH connection failed: {e}")))?;
 
     // 1. Explicit key path
-    if let Some(ref key_path) = options.ssh_key
-        && try_key_auth(&mut session, &user, key_path).await?
-    {
-        return Ok(session);
+    if let Some(ref key_path) = options.ssh_key {
+        if !key_path.exists() {
+            return Err(StacyError::Config(format!(
+                "SSH key file not found: {}",
+                key_path.display()
+            )));
+        }
+        if try_key_auth(&mut session, &user, key_path, true).await? {
+            return Ok(session);
+        }
     }
 
     // 2. Default user SSH keys
     if let Some(home) = home_dir() {
         for candidate in ["id_ed25519", "id_rsa"] {
             let path = home.join(".ssh").join(candidate);
-            if path.exists() && try_key_auth(&mut session, &user, &path).await? {
+            if path.exists() && try_key_auth(&mut session, &user, &path, false).await? {
                 return Ok(session);
             }
         }
@@ -453,10 +568,17 @@ async fn try_key_auth(
     session: &mut client::Handle<SshClientHandler>,
     user: &str,
     path: &std::path::Path,
+    explicit: bool,
 ) -> Result<bool> {
     let passphrase = std::env::var("STACY_SSH_PASSPHRASE").ok();
-    let Ok(key) = load_secret_key(path, passphrase.as_deref()) else {
-        return Ok(false);
+    let key = match load_secret_key(path, passphrase.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            if explicit {
+                tracing::warn!("Failed to load SSH key {}: {e}", path.display());
+            }
+            return Ok(false);
+        }
     };
     let hash_alg = session
         .best_supported_rsa_hash()
@@ -478,8 +600,8 @@ fn resolve_ssh_credentials(
 ) -> (String, Option<String>) {
     if !url.username().is_empty() {
         return (
-            url.username().to_string(),
-            url.password().map(ToString::to_string),
+            percent_decode(url.username()),
+            url.password().map(percent_decode),
         );
     }
     if options.use_netrc {

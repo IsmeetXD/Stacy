@@ -4,6 +4,7 @@ pub mod parser;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use stacy_bt::{TorrentMeta, download_torrent};
 use stacy_core::{
@@ -28,12 +29,55 @@ pub async fn download_metalink(
         progress.set_total_length(total_all);
     }
 
+    if doc.files.len() == 1 {
+        return download_metalink_file(&doc.files[0], options, progress).await;
+    }
+
+    let mut all_paths = Vec::with_capacity(doc.files.len());
+    for file in &doc.files {
+        if let Ok(rel) = sanitize_relative_path(&file.name) {
+            all_paths.push(options.dir.join(rel).to_string_lossy().to_string());
+        }
+    }
+    if !all_paths.is_empty() {
+        progress.set_files(all_paths.clone());
+    }
+
+    let mut cumulative_done = 0u64;
     for file in &doc.files {
         if progress.is_cancelled() {
             return Err(StacyError::Cancelled);
         }
-        download_metalink_file(file, options, progress).await?;
+        let file_prog = ProgressHandle::with_global_limits(
+            progress.cancel_receiver(),
+            0,
+            0,
+            Some(progress.dl_limiter()),
+            Some(progress.ul_limiter()),
+        );
+        let progress_c = progress.clone();
+        let file_prog_c = file_prog.clone();
+        let base_done = cumulative_done;
+        let forwarder = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let snap = file_prog_c.snapshot("ml", stacy_core::JobStatus::Active, None);
+                progress_c.set_completed_length(base_done.saturating_add(snap.completed_length));
+                progress_c.set_connections(snap.connections);
+            }
+        });
+        let res = download_metalink_file(file, options, &file_prog).await;
+        forwarder.abort();
+        let snap = file_prog.snapshot("ml", stacy_core::JobStatus::Complete, None);
+        cumulative_done =
+            cumulative_done.saturating_add(snap.completed_length.max(file.size.unwrap_or(0)));
+        progress.set_completed_length(cumulative_done);
+        if !all_paths.is_empty() {
+            progress.set_files(all_paths.clone());
+        }
+        res?;
     }
+    progress.set_connections(0);
     Ok(())
 }
 
@@ -54,7 +98,10 @@ async fn download_metalink_file(
     if let (Some(total_len), Some(pieces)) = (file.size, file.pieces.as_ref())
         && !ranked_urls.is_empty()
         && total_len > 0
-        && download_chunked_mirrors(
+        && pieces.length > 0
+        && usize::try_from(total_len.div_ceil(pieces.length)).ok() == Some(pieces.hashes.len())
+    {
+        match download_chunked_mirrors(
             &rel_path,
             total_len,
             pieces,
@@ -64,20 +111,41 @@ async fn download_metalink_file(
             progress,
         )
         .await
-        .is_ok()
-    {
-        return Ok(());
+        {
+            Ok(()) => return Ok(()),
+            Err(StacyError::Cancelled) => return Err(StacyError::Cancelled),
+            Err(StacyError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(StacyError::Io(e));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Metalink chunked mirror download failed for {}, falling back to sequential mirrors: {err}",
+                    file.name
+                );
+            }
+        }
     }
 
     // Try ranked mirrors sequentially with full-file fallback + hash verification.
     let mut last_err: Option<StacyError> = None;
     for mu in &ranked_urls {
+        if progress.is_cancelled() {
+            return Err(StacyError::Cancelled);
+        }
         let Ok(parsed) = Url::parse(&mu.url) else {
             continue;
         };
         let mut file_opts = options.clone();
-        file_opts.out = Some(rel_path.to_string_lossy().to_string());
-        file_opts.checksum = file.hashes.first().cloned();
+        if let Some(parent) = out_path.parent() {
+            file_opts.dir = parent.to_path_buf();
+        }
+        file_opts.out = out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| Some(rel_path.to_string_lossy().to_string()));
+        if file_opts.checksum.is_none() {
+            file_opts.checksum = file.hashes.first().cloned();
+        }
 
         let res = match parsed.scheme().to_ascii_lowercase().as_str() {
             "http" | "https" => download_http(&[parsed], &file_opts, progress, false)
@@ -95,6 +163,9 @@ async fn download_metalink_file(
         match res {
             Ok(()) => return Ok(()),
             Err(StacyError::Cancelled) => return Err(StacyError::Cancelled),
+            Err(StacyError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(StacyError::Io(e));
+            }
             Err(e) => last_err = Some(e),
         }
     }
@@ -102,6 +173,9 @@ async fn download_metalink_file(
     // Fallback to BitTorrent metaurl if available.
     if options.follow_torrent != FollowTorrentMode::False {
         for metaurl in &file.metaurls {
+            if progress.is_cancelled() {
+                return Err(StacyError::Cancelled);
+            }
             if metaurl.media_type.contains("torrent")
                 && let Ok(parsed) = Url::parse(&metaurl.url)
                 && let Ok((bytes, _)) = download_to_memory(&parsed, options).await
@@ -163,7 +237,7 @@ async fn download_chunked_mirrors(
         false
     };
     progress.set_total_length(total_len);
-    progress.set_completed_length(store.completed_bytes());
+    progress.set_initial_completed_length(store.completed_bytes());
     progress.set_files(vec![out_path.to_string_lossy().to_string()]);
 
     let disk = DiskBackend::new_with_cache(
@@ -193,22 +267,28 @@ async fn download_chunked_mirrors(
     if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
         limiter.set_rate(options.max_download_limit);
     }
+    let piece_hashes = Arc::new(pieces.hashes.clone());
     let store = Arc::new(Mutex::new(store));
-    let workers = options.split.min(mirrors.len().max(1) * 2).max(1);
+    let last_save = Arc::new(Mutex::new(Instant::now()));
+    let workers = options.split.min(mirrors.len().max(1) * 2).clamp(1, 32);
     progress.set_connections(workers);
 
     let mut handles = Vec::with_capacity(workers);
     for wid in 0..workers {
         let mirrors = mirrors.to_vec();
         let store = Arc::clone(&store);
+        let piece_hashes = Arc::clone(&piece_hashes);
         let disk = disk.clone();
         let client = client.clone();
         let limiter = limiter.clone();
         let options = options.clone();
         let progress = progress.clone();
+        let control_path = control_path.clone();
+        let last_save = Arc::clone(&last_save);
 
         handles.push(tokio::spawn(async move {
             let mut mirror_idx = wid % mirrors.len();
+            let mut cancel_rx = progress.cancel_receiver();
             loop {
                 if progress.is_cancelled() {
                     return Err(StacyError::Cancelled);
@@ -223,30 +303,53 @@ async fn download_chunked_mirrors(
 
                 let mut success = false;
                 for attempt in 0..mirrors.len() {
+                    if progress.is_cancelled() {
+                        store.lock().await.mark_missing(idx);
+                        return Err(StacyError::Cancelled);
+                    }
                     let m = &mirrors[(mirror_idx + attempt) % mirrors.len()];
                     let Ok(parsed) = Url::parse(&m.url) else {
                         continue;
                     };
-                    let fetched = match parsed.scheme().to_ascii_lowercase().as_str() {
-                        "http" | "https" => download_range(&client, &parsed, off, len, &options)
-                            .await
-                            .map(|b| b.to_vec()),
-                        "ftp" | "ftps" => download_ftp_range(&parsed, off, len, &options).await,
-                        "sftp" => download_sftp_range(&parsed, off, len, &options).await,
-                        _ => continue,
+                    let fetched = tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            store.lock().await.mark_missing(idx);
+                            return Err(StacyError::Cancelled);
+                        }
+                        res = async {
+                            match parsed.scheme().to_ascii_lowercase().as_str() {
+                                "http" | "https" => download_range(&client, &parsed, off, len, &options)
+                                    .await
+                                    .map(|b| b.to_vec()),
+                                "ftp" | "ftps" => download_ftp_range(&parsed, off, len, &options).await,
+                                "sftp" => download_sftp_range(&parsed, off, len, &options).await,
+                                _ => Err(StacyError::Protocol("Unsupported mirror scheme".to_string())),
+                            }
+                        } => res,
                     };
 
                     if let Ok(data) = fetched {
-                        let valid = store.lock().await.verify_piece_data(idx, &data).is_ok();
+                        let valid = piece_hashes
+                            .get(idx)
+                            .is_some_and(|expected| expected.verify_bytes(&data).is_ok());
                         if valid {
                             limiter.acquire(data.len()).await;
-                            let disk_c = disk.clone();
-                            tokio::task::spawn_blocking(move || disk_c.write_at(off, &data))
-                                .await
-                                .map_err(|e| StacyError::Io(std::io::Error::other(e)))??;
-                            let mut g = store.lock().await;
-                            g.mark_verified(idx);
-                            progress.add_completed_bytes(len);
+                            disk.write_at_async(off, data).await?;
+                            let maybe_json = {
+                                let mut g = store.lock().await;
+                                g.mark_verified(idx);
+                                progress.add_completed_bytes(len);
+                                let mut ls = last_save.lock().await;
+                                if ls.elapsed() >= Duration::from_secs(2) {
+                                    *ls = Instant::now();
+                                    g.encode_state().ok()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(json) = maybe_json {
+                                let _ = PieceStore::write_state_async(&control_path, json).await;
+                            }
                             mirror_idx = (mirror_idx + attempt) % mirrors.len();
                             success = true;
                             break;

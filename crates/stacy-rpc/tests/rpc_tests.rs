@@ -602,4 +602,26 @@ async fn test_ws_origin_validation_and_session_id_and_multicall_limits() {
         .collect();
     let oversized_batch = reqwest_free_http_post(addr1, Value::Array(big_batch)).await;
     assert_eq!(oversized_batch["error"]["code"], -32600);
+
+    // 8. Non-string URI entries and path traversal `out` option are rejected with -32602
+    let bad_uri = reqwest_free_http_post(
+        addr1,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "stacy.addUri", "params": [["https://example.com/a", 42]]}),
+    )
+    .await;
+    assert_eq!(bad_uri["error"]["code"], -32602);
+
+    let bad_out = reqwest_free_http_post(
+        addr1,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "stacy.addUri", "params": [["https://example.com/a"], {"out": ".."}]}),
+    )
+    .await;
+    assert_eq!(bad_out["error"]["code"], -32602);
+
+    let bad_limit = reqwest_free_http_post(
+        addr1,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "stacy.changeGlobalOption", "params": [{"max-download-limit": "not-a-rate"}]}),
+    )
+    .await;
+    assert_eq!(bad_limit["error"]["code"], -32602);
 }

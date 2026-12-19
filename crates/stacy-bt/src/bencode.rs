@@ -196,6 +196,12 @@ fn decode_with_span(
                 .ok_or_else(|| StacyError::Bencode("Missing ':' in byte string".to_string()))?;
             let len_str = std::str::from_utf8(&input[..colon])
                 .map_err(|_| StacyError::Bencode("Invalid string length".to_string()))?;
+            if len_str.is_empty()
+                || len_str.starts_with('+')
+                || (len_str.len() > 1 && len_str.starts_with('0'))
+            {
+                return Err(StacyError::Bencode("Invalid string length".to_string()));
+            }
             let len = len_str
                 .parse::<usize>()
                 .map_err(|_| StacyError::Bencode("Invalid string length".to_string()))?;

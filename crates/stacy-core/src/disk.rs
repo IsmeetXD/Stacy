@@ -98,10 +98,20 @@ impl WriteCache {
         if data.is_empty() {
             return;
         }
-        // Only merge with an existing overlapping/adjacent segment if the merged buffer stays bounded (<= 256 KiB);
-        // otherwise keep discrete blocks in O(log N) and coalesce contiguous runs on flush.
+        let Some(end) = start.checked_add(data.len() as u64) else {
+            return;
+        };
+
+        // Fast path: extend the immediately preceding contiguous segment when no later segment overlaps.
         const MAX_INLINE_MERGE: usize = 256 * 1024;
-        if let Some((&prev_start, prev_buf)) = self.segments.range_mut(..=start).next_back() {
+        let next_overlaps = self
+            .segments
+            .range(start..)
+            .next()
+            .is_some_and(|(&k, _)| k < end);
+        if !next_overlaps
+            && let Some((&prev_start, prev_buf)) = self.segments.range_mut(..=start).next_back()
+        {
             let prev_end = prev_start + prev_buf.len() as u64;
             if prev_end == start && prev_buf.len() + data.len() <= MAX_INLINE_MERGE {
                 prev_buf.extend_from_slice(data);
@@ -109,34 +119,99 @@ impl WriteCache {
                 return;
             }
         }
-        if let Some(old) = self.segments.insert(start, data.to_vec()) {
-            self.total_bytes -= old.len();
+
+        // Trim any predecessor that overlaps [start, end).
+        if let Some((&prev_start, prev_buf)) = self.segments.range_mut(..start).next_back() {
+            let prev_end = prev_start + prev_buf.len() as u64;
+            if prev_end > end {
+                let off = (start - prev_start) as usize;
+                prev_buf[off..off + data.len()].copy_from_slice(data);
+                return;
+            } else if prev_end > start {
+                let keep = (start - prev_start) as usize;
+                let removed = prev_buf.len() - keep;
+                prev_buf.truncate(keep);
+                self.total_bytes -= removed;
+            }
         }
+
+        // Remove any segments starting within [start, end), preserving any tail past `end`.
+        let overlapping_keys: Vec<u64> = self.segments.range(start..end).map(|(&k, _)| k).collect();
+        let mut preserved_tail: Option<(u64, Vec<u8>)> = None;
+        for key in overlapping_keys {
+            if let Some(mut old) = self.segments.remove(&key) {
+                self.total_bytes -= old.len();
+                let old_end = key + old.len() as u64;
+                if old_end > end {
+                    let tail_off = (end - key) as usize;
+                    let tail = old.split_off(tail_off);
+                    preserved_tail = Some((end, tail));
+                }
+            }
+        }
+
+        self.segments.insert(start, data.to_vec());
         self.total_bytes += data.len();
+        if let Some((tail_start, tail)) = preserved_tail {
+            self.total_bytes += tail.len();
+            self.segments.insert(tail_start, tail);
+        }
     }
 
-    fn overlay(&self, global_offset: u64, out: &mut [u8]) -> usize {
-        let req_end = global_offset + out.len() as u64;
-        let mut covered = 0usize;
-        for (&seg_start, seg_data) in &self.segments {
-            let seg_end = seg_start + seg_data.len() as u64;
-            if seg_end <= global_offset || seg_start >= req_end {
-                continue;
+    /// Copies any cached bytes overlapping `[global_offset, global_offset + out.len())` into `out`
+    /// and returns the sorted list of non-overlapping covered byte intervals `[start, end)`.
+    fn copy_overlapping(&self, global_offset: u64, out: &mut [u8]) -> Vec<(u64, u64)> {
+        let Some(req_end) = global_offset.checked_add(out.len() as u64) else {
+            return Vec::new();
+        };
+        let mut covered = Vec::new();
+
+        // Include at most one segment starting before `global_offset` that may cross into it.
+        if let Some((&prev_start, prev_data)) = self.segments.range(..global_offset).next_back() {
+            let prev_end = prev_start + prev_data.len() as u64;
+            if prev_end > global_offset {
+                let ov_start = global_offset;
+                let ov_end = req_end.min(prev_end);
+                let len = (ov_end - ov_start) as usize;
+                let src_off = (ov_start - prev_start) as usize;
+                out[..len].copy_from_slice(&prev_data[src_off..src_off + len]);
+                covered.push((ov_start, ov_end));
             }
-            let ov_start = global_offset.max(seg_start);
+        }
+
+        for (&seg_start, seg_data) in self.segments.range(global_offset..req_end) {
+            let seg_end = seg_start + seg_data.len() as u64;
             let ov_end = req_end.min(seg_end);
-            let len = (ov_end - ov_start) as usize;
-            let dst_off = (ov_start - global_offset) as usize;
-            let src_off = (ov_start - seg_start) as usize;
-            out[dst_off..dst_off + len].copy_from_slice(&seg_data[src_off..src_off + len]);
-            covered += len;
+            let len = (ov_end - seg_start) as usize;
+            let dst_off = (seg_start - global_offset) as usize;
+            out[dst_off..dst_off + len].copy_from_slice(&seg_data[..len]);
+            covered.push((seg_start, ov_end));
         }
         covered
     }
 
-    fn drain_all(&mut self) -> Vec<(u64, Vec<u8>)> {
+    fn drain_coalesced(&mut self) -> Vec<(u64, Vec<u8>)> {
+        const MAX_COALESCE_BATCH: usize = 4 * 1024 * 1024;
         self.total_bytes = 0;
-        std::mem::take(&mut self.segments).into_iter().collect()
+        let raw = std::mem::take(&mut self.segments);
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::with_capacity(raw.len().min(64));
+        for (off, buf) in raw {
+            if let Some((last_off, last_buf)) = out.last_mut()
+                && *last_off + last_buf.len() as u64 == off
+                && last_buf.len() + buf.len() <= MAX_COALESCE_BATCH
+            {
+                last_buf.extend_from_slice(&buf);
+                continue;
+            }
+            out.push((off, buf));
+        }
+        out
+    }
+
+    fn restore(&mut self, remaining: Vec<(u64, Vec<u8>)>) {
+        for (off, buf) in remaining {
+            self.insert(off, &buf);
+        }
     }
 }
 
@@ -146,6 +221,7 @@ pub struct DiskBackend {
     files: Arc<Vec<MappedFile>>,
     pool: Arc<Mutex<HandlePool>>,
     cache: Arc<Mutex<WriteCache>>,
+    read_only: bool,
 }
 
 impl DiskBackend {
@@ -183,6 +259,7 @@ impl DiskBackend {
                 read_only,
             })),
             cache: Arc::new(Mutex::new(WriteCache::new(cache_capacity_bytes))),
+            read_only,
         })
     }
 
@@ -191,6 +268,9 @@ impl DiskBackend {
     }
 
     pub fn prepare(&self, mode: AllocationMode, allow_overwrite: bool, resume: bool) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         for (idx, f) in self.files.iter().enumerate() {
             if f.full_path.exists() && !allow_overwrite && !resume {
                 return Err(StacyError::Io(std::io::Error::new(
@@ -229,6 +309,12 @@ impl DiskBackend {
         if data.is_empty() {
             return Ok(());
         }
+        if self.read_only {
+            return Err(StacyError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Cannot write to read-only DiskBackend",
+            )));
+        }
 
         let to_flush = {
             let mut cache = self
@@ -240,7 +326,7 @@ impl DiskBackend {
             } else {
                 cache.insert(global_offset, data);
                 if cache.total_bytes >= cache.capacity {
-                    Some(cache.drain_all())
+                    Some(cache.drain_coalesced())
                 } else {
                     return Ok(());
                 }
@@ -248,102 +334,99 @@ impl DiskBackend {
         };
 
         if let Some(segments) = to_flush {
-            for (off, seg) in segments {
-                self.write_direct(off, &seg)?;
-            }
+            self.flush_segments(segments)?;
             return Ok(());
         }
 
         self.write_direct(global_offset, data)
     }
 
+    fn flush_segments(&self, segments: Vec<(u64, Vec<u8>)>) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| StacyError::Io(std::io::Error::other("Disk mutex poisoned")))?;
+        let mut iter = segments.into_iter();
+        while let Some((off, seg)) = iter.next() {
+            if let Err(e) = write_direct_with_pool(&self.files, &mut pool, off, &seg) {
+                drop(pool);
+                let mut unpushed = Vec::with_capacity(iter.len() + 1);
+                unpushed.push((off, seg));
+                unpushed.extend(iter);
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.restore(unpushed);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn write_direct(&self, global_offset: u64, data: &[u8]) -> Result<()> {
-        let mut remaining = data;
-        let mut cur_offset = global_offset;
+        let mut pool = self
+            .pool
+            .lock()
+            .map_err(|_| StacyError::Io(std::io::Error::other("Disk mutex poisoned")))?;
+        write_direct_with_pool(&self.files, &mut pool, global_offset, data)
+    }
+
+    pub fn read_at(&self, global_offset: u64, len: usize) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let req_end = global_offset.checked_add(len as u64).ok_or_else(|| {
+            StacyError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Read offset overflow",
+            ))
+        })?;
+        let mut out = vec![0u8; len];
+
+        let uncovered = {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| StacyError::Io(std::io::Error::other("Disk cache mutex poisoned")))?;
+            if cache.total_bytes == 0 {
+                vec![(global_offset, req_end)]
+            } else {
+                let covered = cache.copy_overlapping(global_offset, &mut out);
+                let mut gaps = Vec::new();
+                let mut cursor = global_offset;
+                for (cs, ce) in covered {
+                    if cursor < cs {
+                        gaps.push((cursor, cs));
+                    }
+                    cursor = cursor.max(ce);
+                }
+                if cursor < req_end {
+                    gaps.push((cursor, req_end));
+                }
+                gaps
+            }
+        };
+
+        if uncovered.is_empty() {
+            return Ok(out);
+        }
 
         let mut pool = self
             .pool
             .lock()
             .map_err(|_| StacyError::Io(std::io::Error::other("Disk mutex poisoned")))?;
 
-        for (idx, f) in self.files.iter().enumerate() {
-            if f.length == 0 {
-                continue;
-            }
-            let f_end = f.offset + f.length;
-            if cur_offset >= f_end || cur_offset + (remaining.len() as u64) <= f.offset {
-                continue;
-            }
-            let local_off = cur_offset.saturating_sub(f.offset);
-            let writable = ((f.length - local_off) as usize).min(remaining.len());
-            let slice = &remaining[..writable];
-            let file = pool.get_or_open(idx, &f.full_path)?;
-            platform_write_all_at(file, slice, local_off)?;
-            remaining = &remaining[writable..];
-            cur_offset += writable as u64;
-            if remaining.is_empty() {
-                break;
-            }
-        }
-
-        if !remaining.is_empty() {
-            return Err(StacyError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Write exceeded mapped file spans",
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn read_at(&self, global_offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; len];
-        let mut out_pos = 0usize;
-        let mut cur_offset = global_offset;
-
-        let disk_res: Result<()> = {
-            let mut pool = self
-                .pool
-                .lock()
-                .map_err(|_| StacyError::Io(std::io::Error::other("Disk mutex poisoned")))?;
-
-            for (idx, f) in self.files.iter().enumerate() {
-                if f.length == 0 {
-                    continue;
-                }
-                let f_end = f.offset + f.length;
-                if cur_offset >= f_end || cur_offset + ((len - out_pos) as u64) <= f.offset {
-                    continue;
-                }
-                let local_off = cur_offset.saturating_sub(f.offset);
-                let readable = ((f.length - local_off) as usize).min(len - out_pos);
-                let file = pool.get_or_open(idx, &f.full_path)?;
-                platform_read_exact_at(file, &mut out[out_pos..out_pos + readable], local_off)?;
-                out_pos += readable;
-                cur_offset += readable as u64;
-                if out_pos == len {
-                    break;
-                }
-            }
-            Ok(())
-        };
-
-        let covered = {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| StacyError::Io(std::io::Error::other("Disk cache mutex poisoned")))?;
-            cache.overlay(global_offset, &mut out)
-        };
-
-        if let Err(e) = disk_res {
-            if covered < len {
-                return Err(e);
-            }
-        } else if out_pos != len && covered < len {
-            return Err(StacyError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Read exceeded mapped file spans",
-            )));
+        for (gap_start, gap_end) in uncovered {
+            let dst_start = (gap_start - global_offset) as usize;
+            let dst_end = (gap_end - global_offset) as usize;
+            read_direct_with_pool(
+                &self.files,
+                &mut pool,
+                gap_start,
+                &mut out[dst_start..dst_end],
+            )?;
         }
         Ok(out)
     }
@@ -354,11 +437,9 @@ impl DiskBackend {
                 .cache
                 .lock()
                 .map_err(|_| StacyError::Io(std::io::Error::other("Disk cache mutex poisoned")))?;
-            cache.drain_all()
+            cache.drain_coalesced()
         };
-        for (off, seg) in segments {
-            self.write_direct(off, &seg)?;
-        }
+        self.flush_segments(segments)?;
 
         let mut pool = self
             .pool
@@ -415,16 +496,31 @@ impl DiskBackend {
 #[cfg(target_os = "macos")]
 fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
     if len > 0 {
+        let len_off = libc::off_t::try_from(len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Preallocate length overflow",
+            )
+        })?;
         let mut store = libc::fstore_t {
             fst_flags: libc::F_ALLOCATECONTIG,
             fst_posmode: libc::F_PEOFPOSMODE,
             fst_offset: 0,
-            fst_length: len as libc::off_t,
+            fst_length: len_off,
             fst_bytesalloc: 0,
         };
-        if nix::fcntl::fcntl(&*file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store)).is_err() {
+        if let Err(err) = nix::fcntl::fcntl(&*file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store))
+        {
+            if err == nix::errno::Errno::ENOSPC {
+                return Err(err.into());
+            }
             store.fst_flags = libc::F_ALLOCATEALL;
-            let _ = nix::fcntl::fcntl(&*file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store));
+            if let Err(err2) =
+                nix::fcntl::fcntl(&*file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store))
+                && err2 == nix::errno::Errno::ENOSPC
+            {
+                return Err(err2.into());
+            }
         }
     }
     file.set_len(len)
@@ -433,12 +529,18 @@ fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
     if len > 0 {
-        let _ = nix::fcntl::fallocate(
-            &*file,
-            nix::fcntl::FallocateFlags::empty(),
-            0,
-            len as libc::off_t,
-        );
+        let len_off = libc::off_t::try_from(len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Preallocate length overflow",
+            )
+        })?;
+        if let Err(err) =
+            nix::fcntl::fallocate(&*file, nix::fcntl::FallocateFlags::empty(), 0, len_off)
+            && err == nix::errno::Errno::ENOSPC
+        {
+            return Err(err.into());
+        }
     }
     file.set_len(len)
 }
@@ -446,6 +548,84 @@ fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn platform_preallocate(file: &mut File, len: u64) -> std::io::Result<()> {
     file.set_len(len)
+}
+
+fn write_direct_with_pool(
+    files: &[MappedFile],
+    pool: &mut HandlePool,
+    global_offset: u64,
+    data: &[u8],
+) -> Result<()> {
+    let mut remaining = data;
+    let mut cur_offset = global_offset;
+
+    for (idx, f) in files.iter().enumerate() {
+        if f.length == 0 {
+            continue;
+        }
+        let f_end = f.offset.saturating_add(f.length);
+        let write_end = cur_offset.saturating_add(remaining.len() as u64);
+        if cur_offset >= f_end || write_end <= f.offset {
+            continue;
+        }
+        let local_off = cur_offset.saturating_sub(f.offset);
+        let writable = ((f.length - local_off) as usize).min(remaining.len());
+        let slice = &remaining[..writable];
+        let file = pool.get_or_open(idx, &f.full_path)?;
+        platform_write_all_at(file, slice, local_off)?;
+        remaining = &remaining[writable..];
+        cur_offset = cur_offset.saturating_add(writable as u64);
+        if remaining.is_empty() {
+            break;
+        }
+    }
+
+    if !remaining.is_empty() {
+        return Err(StacyError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Write exceeded mapped file spans",
+        )));
+    }
+    Ok(())
+}
+
+fn read_direct_with_pool(
+    files: &[MappedFile],
+    pool: &mut HandlePool,
+    global_offset: u64,
+    out: &mut [u8],
+) -> Result<()> {
+    let len = out.len();
+    let mut out_pos = 0usize;
+    let mut cur_offset = global_offset;
+
+    for (idx, f) in files.iter().enumerate() {
+        if f.length == 0 {
+            continue;
+        }
+        let f_end = f.offset.saturating_add(f.length);
+        let read_end = cur_offset.saturating_add((len - out_pos) as u64);
+        if cur_offset >= f_end || read_end <= f.offset {
+            continue;
+        }
+        let local_off = cur_offset.saturating_sub(f.offset);
+        let readable = ((f.length - local_off) as usize).min(len - out_pos);
+        let file = pool.get_or_open(idx, &f.full_path)?;
+        platform_read_exact_at(file, &mut out[out_pos..out_pos + readable], local_off)?;
+        out_pos += readable;
+        cur_offset = cur_offset.saturating_add(readable as u64);
+        if out_pos == len {
+            break;
+        }
+    }
+
+    if out_pos != len {
+        return Err(StacyError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Read exceeded mapped file spans",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

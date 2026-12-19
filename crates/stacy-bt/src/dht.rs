@@ -100,7 +100,12 @@ impl DhtDiscovery {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_vec(&state) {
-            let _ = tokio::fs::write(path, json).await;
+            let tmp = path.with_file_name(format!(".dht.{}.json.tmp", std::process::id()));
+            if tokio::fs::write(&tmp, json).await.is_ok()
+                && tokio::fs::rename(&tmp, &path).await.is_err()
+            {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
         }
     }
 
@@ -121,7 +126,10 @@ impl DhtDiscovery {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_vec(&state) {
-            let _ = std::fs::write(path, json);
+            let tmp = path.with_file_name(format!(".dht.{}.json.tmp", std::process::id()));
+            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -139,23 +147,28 @@ impl DhtDiscovery {
         let sock_v6 = UdpSocket::bind("[::]:0").await.ok();
 
         let mut frontier: Vec<SocketAddr> = self.known_nodes.clone();
-        for (host, port) in extra_nodes.iter().chain(
-            DEFAULT_BOOTSTRAP_NODES
-                .iter()
-                .map(|(h, p)| (h.to_string(), *p))
-                .collect::<Vec<_>>()
-                .iter(),
-        ) {
-            if let Ok(Ok(addrs)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::net::lookup_host((host.as_str(), *port)),
+        let hosts: Vec<(String, u16)> = extra_nodes
+            .iter()
+            .cloned()
+            .chain(
+                DEFAULT_BOOTSTRAP_NODES
+                    .iter()
+                    .map(|(h, p)| (h.to_string(), *p)),
             )
+            .collect();
+        let lookups = futures::future::join_all(hosts.into_iter().map(|(host, port)| async move {
+            tokio::time::timeout(Duration::from_secs(2), async move {
+                tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map(|it| it.collect::<Vec<_>>())
+            })
             .await
-            {
-                for addr in addrs {
-                    if (addr.is_ipv4() || sock_v6.is_some()) && !frontier.contains(&addr) {
-                        frontier.push(addr);
-                    }
+        }))
+        .await;
+        for addrs in lookups.into_iter().flatten().flatten() {
+            for addr in addrs {
+                if (addr.is_ipv4() || sock_v6.is_some()) && !frontier.contains(&addr) {
+                    frontier.push(addr);
                 }
             }
         }
@@ -172,8 +185,10 @@ impl DhtDiscovery {
                 .filter(|a| queried.insert(*a))
                 .collect();
 
+            let mut expected_tx = HashSet::new();
             for (idx, addr) in batch.iter().enumerate() {
-                let tx = [(rounds as u8), (idx as u8)];
+                let tx = [rounds as u8, idx as u8];
+                expected_tx.insert(tx);
                 let pkt = build_get_peers_query(&tx, &self.node_id, info_hash);
                 if addr.is_ipv4() {
                     let _ = sock_v4.send_to(&pkt, addr).await;
@@ -200,12 +215,15 @@ impl DhtDiscovery {
 
                 match recv_res {
                     Ok(Ok((pkt, from))) => {
-                        if !self.known_nodes.contains(&from) && self.known_nodes.len() < 256 {
-                            self.known_nodes.push(from);
-                        }
                         if let Ok(root) = decode(&pkt)
+                            && let Some(t) = root.dict_get(b"t").and_then(|v| v.as_bytes())
+                            && t.len() == 2
+                            && expected_tx.contains(&[t[0], t[1]])
                             && let Some(r) = root.dict_get(b"r")
                         {
+                            if !self.known_nodes.contains(&from) && self.known_nodes.len() < 256 {
+                                self.known_nodes.push(from);
+                            }
                             if let Some(vals) = r.dict_get(b"values").and_then(|v| v.as_list()) {
                                 for val in vals {
                                     if let Some(b) = val.as_bytes() {

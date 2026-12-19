@@ -4,10 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
 use rustls_platform_verifier::ConfigVerifierExt;
 use stacy_core::{
     DiskBackend, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result, StacyError,
-    TransferOptions, filename_from_url, lookup_default_netrc, lookup_netrc_file, sanitize_filename,
+    TransferOptions, filename_from_url, lookup_default_netrc, lookup_netrc_file, percent_decode,
+    sanitize_filename,
 };
 use suppaftp::tokio::{
     AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsFtpStream, ImplAsyncFtpStream, TokioTlsStream,
@@ -40,7 +45,8 @@ pub async fn download_ftp(
     let port = url.port().unwrap_or(default_port);
     let addr = format!("{host}:{port}");
     let (user, pass) = resolve_credentials(url, options);
-    let remote_path = url.path().trim_start_matches('/');
+    let decoded_path = percent_decode(url.path());
+    let remote_path = decoded_path.trim_start_matches('/');
     if remote_path.is_empty() {
         return Err(StacyError::Protocol(
             "FTP URL missing file path".to_string(),
@@ -88,6 +94,7 @@ pub async fn download_ftp(
             timeout,
             host,
             options.ftps_implicit || port == 990,
+            options,
         )
         .await?;
         ftp.set_mode(if options.ftp_pasv {
@@ -185,7 +192,8 @@ pub async fn download_ftp_range(
     let port = url.port().unwrap_or(default_port);
     let addr = format!("{host}:{port}");
     let (user, pass) = resolve_credentials(url, options);
-    let remote_path = url.path().trim_start_matches('/');
+    let decoded_path = percent_decode(url.path());
+    let remote_path = decoded_path.trim_start_matches('/');
     let timeout = Duration::from_secs(options.timeout_secs.max(1));
     let addr_sock = tokio::net::lookup_host(&addr)
         .await?
@@ -203,10 +211,12 @@ pub async fn download_ftp_range(
             timeout,
             host,
             options.ftps_implicit || port == 990,
+            options,
         )
         .await?;
         ftp.set_mode(mode);
-        let data = read_range_from_stream(&mut ftp, &user, &pass, remote_path, start, len).await?;
+        let data = read_range_from_stream(&mut ftp, &user, &pass, remote_path, start, len, timeout)
+            .await?;
         let _ = ftp.quit().await;
         Ok(data)
     } else {
@@ -214,10 +224,116 @@ pub async fn download_ftp_range(
             .await
             .map_err(|e| StacyError::Protocol(format!("FTP connect failed: {e}")))?;
         ftp.set_mode(mode);
-        let data = read_range_from_stream(&mut ftp, &user, &pass, remote_path, start, len).await?;
+        let data = read_range_from_stream(&mut ftp, &user, &pass, remote_path, start, len, timeout)
+            .await?;
         let _ = ftp.quit().await;
         Ok(data)
     }
+}
+
+#[derive(Debug)]
+struct NoCertVerifier;
+
+impl ServerCertVerifier for NoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+fn build_ftps_tls_config(options: &TransferOptions) -> Result<rustls::ClientConfig> {
+    if !options.check_certificate {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| StacyError::Config(format!("FTPS TLS config failed: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerifier));
+        return if let Some(ref cert_path) = options.client_cert {
+            let pem = std::fs::read(cert_path)?;
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| StacyError::Config(format!("Invalid FTPS client cert PEM: {e}")))?;
+            let key = PrivateKeyDer::from_pem_slice(&pem)
+                .map_err(|e| StacyError::Config(format!("Invalid FTPS client key PEM: {e}")))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| StacyError::Config(format!("FTPS client auth config failed: {e}")))
+        } else {
+            Ok(builder.with_no_client_auth())
+        };
+    }
+
+    if let Some(ref ca_path) = options.ca_certificate {
+        let pem = std::fs::read(ca_path)?;
+        let mut store = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert.map_err(|e| StacyError::Config(format!("Invalid FTPS CA PEM: {e}")))?;
+            store
+                .add(cert)
+                .map_err(|e| StacyError::Config(format!("Invalid FTPS CA cert: {e}")))?;
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| StacyError::Config(format!("FTPS TLS config failed: {e}")))?
+            .with_root_certificates(store);
+        return if let Some(ref cert_path) = options.client_cert {
+            let cpem = std::fs::read(cert_path)?;
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cpem)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| StacyError::Config(format!("Invalid FTPS client cert PEM: {e}")))?;
+            let key = PrivateKeyDer::from_pem_slice(&cpem)
+                .map_err(|e| StacyError::Config(format!("Invalid FTPS client key PEM: {e}")))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| StacyError::Config(format!("FTPS client auth config failed: {e}")))
+        } else {
+            Ok(builder.with_no_client_auth())
+        };
+    }
+
+    rustls::ClientConfig::with_platform_verifier()
+        .map_err(|e| StacyError::Config(format!("FTPS TLS init failed: {e}")))
 }
 
 async fn connect_ftps_stream(
@@ -225,9 +341,9 @@ async fn connect_ftps_stream(
     timeout: Duration,
     host: &str,
     implicit: bool,
+    options: &TransferOptions,
 ) -> Result<AsyncRustlsFtpStream> {
-    let tls_config = rustls::ClientConfig::with_platform_verifier()
-        .map_err(|e| StacyError::Config(format!("FTPS TLS init failed: {e}")))?;
+    let tls_config = build_ftps_tls_config(options)?;
     let connector =
         AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(Arc::new(tls_config)));
     if implicit {
@@ -274,7 +390,7 @@ async fn segmented_ftp_download(
         false
     };
     progress.set_total_length(total_length);
-    progress.set_completed_length(store.completed_bytes());
+    progress.set_initial_completed_length(store.completed_bytes());
 
     let disk = DiskBackend::new_with_cache(
         &options.dir,
@@ -396,7 +512,8 @@ async fn run_ftp_worker(
     let port = url.port().unwrap_or(default_port);
     let addr = format!("{host}:{port}");
     let (user, pass) = resolve_credentials(url, options);
-    let remote_path = url.path().trim_start_matches('/');
+    let decoded_path = percent_decode(url.path());
+    let remote_path = decoded_path.trim_start_matches('/');
     let timeout = Duration::from_secs(options.timeout_secs.max(1));
     let addr_sock = tokio::net::lookup_host(&addr)
         .await?
@@ -443,6 +560,7 @@ async fn run_ftp_worker(
                     timeout,
                     host,
                     options.ftps_implicit || port == 990,
+                    options,
                 )
                 .await
                 {
@@ -453,9 +571,10 @@ async fn run_ftp_worker(
                             &user,
                             &pass,
                             remote_path,
-                            current,
+                            &mut current,
                             &mut next_pref,
                             end_piece,
+                            timeout,
                             progress,
                             limiter,
                             store,
@@ -478,9 +597,10 @@ async fn run_ftp_worker(
                             &user,
                             &pass,
                             remote_path,
-                            current,
+                            &mut current,
                             &mut next_pref,
                             end_piece,
+                            timeout,
                             progress,
                             limiter,
                             store,
@@ -508,11 +628,15 @@ async fn run_ftp_worker(
                         store.lock().await.mark_missing(current.0);
                         return Err(err);
                     }
-                    // Re-check if partial piece is still missing before retrying
-                    let _ = current;
                     let backoff_ms = (300 * attempt as u64).min(3000);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    current = first_piece;
+                    let mut cancel_rx = progress.cancel_receiver();
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            store.lock().await.mark_missing(current.0);
+                            return Err(StacyError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
                 }
             }
         }
@@ -525,9 +649,10 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
     user: &str,
     pass: &str,
     remote_path: &str,
-    first_piece: (usize, u64, u64),
+    cur: &mut (usize, u64, u64),
     next_pref: &mut usize,
     end_piece: usize,
+    timeout: Duration,
     progress: &ProgressHandle,
     limiter: &RateLimiter,
     store: &Arc<Mutex<PieceStore>>,
@@ -542,9 +667,11 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
         .await
         .map_err(|e| StacyError::Protocol(format!("FTP TYPE I failed: {e}")))?;
 
-    let (first_idx, first_off, first_len) = first_piece;
+    let (_, first_off, _) = *cur;
     if first_off > 0 {
-        ftp.resume_transfer(first_off as usize)
+        let rest_off = usize::try_from(first_off)
+            .map_err(|_| StacyError::Protocol("FTP REST offset overflow".to_string()))?;
+        ftp.resume_transfer(rest_off)
             .await
             .map_err(|e| StacyError::Protocol(format!("FTP REST failed: {e}")))?;
     }
@@ -554,11 +681,10 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
         .map_err(|e| StacyError::Protocol(format!("FTP RETR failed: {e}")))?;
 
     let mut cancel_rx = progress.cancel_receiver();
-    let mut cur = (first_idx, first_off, first_len);
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
-        let (idx, offset, len) = cur;
+        let (idx, offset, len) = *cur;
         let mut piece_data = Vec::with_capacity(len as usize);
         while (piece_data.len() as u64) < len {
             let need = ((len as usize) - piece_data.len()).min(buf.len());
@@ -567,14 +693,15 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
                     store.lock().await.mark_missing(idx);
                     return Err(StacyError::Cancelled);
                 }
-                r = data_stream.read(&mut buf[..need]) => r,
+                r = tokio::time::timeout(timeout, data_stream.read(&mut buf[..need])) => {
+                    r.map_err(|_| StacyError::Protocol("FTP data read timed out".to_string()))?
+                }
             };
             let n = read_res?;
             if n == 0 {
                 break;
             }
             limiter.acquire(n).await;
-            progress.add_completed_bytes(n as u64);
             piece_data.extend_from_slice(&buf[..n]);
         }
 
@@ -591,6 +718,7 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
         let maybe_json = {
             let mut guard = store.lock().await;
             guard.mark_verified(idx);
+            progress.add_completed_bytes(len);
             let mut ls = last_save.lock().await;
             if ls.elapsed() >= Duration::from_secs(2) {
                 *ls = Instant::now();
@@ -623,7 +751,7 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
             }
         };
         match next_contiguous {
-            Some(next_piece) => cur = next_piece,
+            Some(next_piece) => *cur = next_piece,
             None => break,
         }
     }
@@ -640,11 +768,16 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
     progress: &ProgressHandle,
     known_size: Option<u64>,
 ) -> Result<()> {
-    if let Some(total) = known_size {
+    let total_size = if let Some(total) = known_size {
         progress.set_total_length(total);
+        Some(total)
     } else if let Ok(total) = ftp.size(remote_path).await {
-        progress.set_total_length(total as u64);
-    }
+        let t = total as u64;
+        progress.set_total_length(t);
+        Some(t)
+    } else {
+        None
+    };
     let _ = ftp.mdtm(remote_path).await;
 
     let existing_len = if options.auto_continue && !options.allow_overwrite && out_path.exists() {
@@ -653,8 +786,28 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
         0
     };
 
+    if let Some(total) = total_size
+        && existing_len > 0
+    {
+        if existing_len == total {
+            progress.set_initial_completed_length(total);
+            return Ok(());
+        }
+        if existing_len > total {
+            return Err(StacyError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "Existing file is larger than remote target: {}",
+                    out_path.display()
+                ),
+            )));
+        }
+    }
+
     let mut file = if existing_len > 0 {
-        ftp.resume_transfer(existing_len as usize)
+        let rest_off = usize::try_from(existing_len)
+            .map_err(|_| StacyError::Protocol("FTP REST offset overflow".to_string()))?;
+        ftp.resume_transfer(rest_off)
             .await
             .map_err(|e| StacyError::Protocol(format!("FTP REST failed: {e}")))?;
         let mut f = tokio::fs::OpenOptions::new()
@@ -662,7 +815,7 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
             .open(out_path)
             .await?;
         f.seek(std::io::SeekFrom::Start(existing_len)).await?;
-        progress.set_completed_length(existing_len);
+        progress.set_initial_completed_length(existing_len);
         f
     } else {
         tokio::fs::File::create(out_path).await?
@@ -678,6 +831,8 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
     if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
         limiter.set_rate(options.max_download_limit);
     }
+    let timeout = Duration::from_secs(options.timeout_secs.max(1));
+    let mut cancel_rx = progress.cancel_receiver();
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
@@ -685,7 +840,19 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
             progress.set_connections(0);
             return Err(StacyError::Cancelled);
         }
-        let n = data_stream.read(&mut buf).await?;
+        let read_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                progress.set_connections(0);
+                return Err(StacyError::Cancelled);
+            }
+            r = tokio::time::timeout(timeout, data_stream.read(&mut buf)) => {
+                r.map_err(|_| {
+                    progress.set_connections(0);
+                    StacyError::Protocol("FTP data read timed out".to_string())
+                })?
+            }
+        };
+        let n = read_res?;
         if n == 0 {
             break;
         }
@@ -695,6 +862,7 @@ async fn transfer_with_stream<T: TokioTlsStream + Send>(
     }
 
     file.flush().await?;
+    file.sync_data().await?;
     data_stream
         .finish()
         .await
@@ -710,6 +878,7 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
     remote_path: &str,
     start: u64,
     len: u64,
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
     ftp.login(user, pass)
         .await
@@ -718,7 +887,9 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
         .await
         .map_err(|e| StacyError::Protocol(format!("FTP TYPE I failed: {e}")))?;
     if start > 0 {
-        ftp.resume_transfer(start as usize)
+        let rest_off = usize::try_from(start)
+            .map_err(|_| StacyError::Protocol("FTP REST offset overflow".to_string()))?;
+        ftp.resume_transfer(rest_off)
             .await
             .map_err(|e| StacyError::Protocol(format!("FTP REST failed: {e}")))?;
     }
@@ -731,7 +902,9 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
     let mut buf = vec![0u8; 32 * 1024];
     while (out.len() as u64) < len {
         let need = ((len as usize) - out.len()).min(buf.len());
-        let n = data_stream.read(&mut buf[..need]).await?;
+        let n = tokio::time::timeout(timeout, data_stream.read(&mut buf[..need]))
+            .await
+            .map_err(|_| StacyError::Protocol("FTP range read timed out".to_string()))??;
         if n == 0 {
             break;
         }
@@ -750,8 +923,8 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
 fn resolve_credentials(url: &Url, options: &TransferOptions) -> (String, String) {
     if !url.username().is_empty() {
         return (
-            url.username().to_string(),
-            url.password().unwrap_or("").to_string(),
+            percent_decode(url.username()),
+            percent_decode(url.password().unwrap_or("")),
         );
     }
     if options.use_netrc

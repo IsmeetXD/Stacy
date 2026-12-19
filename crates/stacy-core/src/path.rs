@@ -2,9 +2,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Result, StacyError};
 
-/// Rejects path traversal (`..`), rooted paths, drive prefixes, backslashes, and NUL bytes.
+/// Rejects path traversal (`..`), rooted paths, drive prefixes, backslashes, and control bytes.
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err(StacyError::InvalidPath(raw.to_string()));
     }
     let normalized = raw.replace('\\', "/");
@@ -38,6 +38,22 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
         return Err(StacyError::InvalidPath(raw.to_string()));
     }
     Ok(clean)
+}
+
+/// Validates a single strict path segment (e.g. from BitTorrent `info.name` or `files[*].path`).
+/// Rejects slashes, backslashes, `.`, `..`, drive prefixes, and control characters instead of stripping.
+pub fn sanitize_path_segment(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\'])
+        || raw.chars().any(char::is_control)
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(StacyError::InvalidPath(raw.to_string()));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Sanitizes a single filename component (for `Content-Disposition` or URL path basename).
@@ -75,7 +91,7 @@ pub fn filename_from_url(url: &url::Url) -> String {
     "index.html".to_string()
 }
 
-fn percent_decode(input: &str) -> String {
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

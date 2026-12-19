@@ -104,7 +104,7 @@ pub(crate) fn render_completions(shell: CompletionShell) -> String {
                 if let Some(long) = arg.get_long() {
                     let desc = arg
                         .get_help()
-                        .map(|h| h.to_string().replace('\'', "\\'"))
+                        .map(|h| h.to_string().replace('\\', "\\\\").replace('\'', "\\'"))
                         .unwrap_or_default();
                     let short_part = arg
                         .get_short()

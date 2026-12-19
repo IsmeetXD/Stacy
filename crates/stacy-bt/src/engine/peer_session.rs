@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rand::RngExt;
-use stacy_core::{BtEncryptionMode, Result, StacyError};
+use stacy_core::{BtEncryptionMode, ProgressHandle, RateLimiter, Result, StacyError};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 use super::SwarmState;
 use crate::mse::{PeerStream, negotiate_inbound_mse};
@@ -43,14 +44,24 @@ pub(super) async fn accept_peer_stream(
                     "Plaintext peer rejected because --bt-encryption=require".to_string(),
                 ))
             } else {
-                negotiate_inbound_mse(stream, info_hash).await
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    negotiate_inbound_mse(stream, info_hash),
+                )
+                .await
+                .map_err(|_| StacyError::Protocol("Inbound MSE timeout".to_string()))?
             }
         }
         BtEncryptionMode::Auto => {
             if is_plain_bt {
                 Ok(PeerStream::Plain(stream))
             } else {
-                negotiate_inbound_mse(stream, info_hash).await
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    negotiate_inbound_mse(stream, info_hash),
+                )
+                .await
+                .map_err(|_| StacyError::Protocol("Inbound MSE timeout".to_string()))?
             }
         }
     }
@@ -68,14 +79,18 @@ struct ActivePiece {
 struct PeerSessionInit {
     remote_hs: Handshake,
     num_pieces: usize,
-    have_rx: tokio::sync::broadcast::Receiver<u32>,
+    piece_length: u64,
+    have_rx: broadcast::Receiver<u32>,
     private_torrent: bool,
+    dl_limiter: RateLimiter,
+    ul_limiter: RateLimiter,
 }
 
 async fn negotiate_peer_extensions(
     swarm: &Arc<Mutex<SwarmState>>,
     stream: &mut PeerStream,
     outbound: bool,
+    peer_addr: Option<SocketAddr>,
 ) -> Result<PeerSessionInit> {
     let (
         info_hash,
@@ -87,6 +102,9 @@ async fn negotiate_peer_extensions(
         is_complete,
         is_empty,
         num_pieces,
+        piece_length,
+        dl_limiter,
+        ul_limiter,
     ) = {
         let g = swarm.lock().await;
         let bf_bits = g.store.bitfield();
@@ -103,6 +121,9 @@ async fn negotiate_peer_extensions(
             complete,
             empty,
             g.store.num_pieces(),
+            g.meta.piece_length,
+            g.dl_limiter.clone(),
+            g.ul_limiter.clone(),
         )
     };
 
@@ -123,6 +144,13 @@ async fn negotiate_peer_extensions(
         ));
     }
 
+    if let Some(addr) = peer_addr {
+        let mut g = swarm.lock().await;
+        if g.known_peers.len() < 256 && !g.known_peers.contains(&addr) {
+            g.known_peers.push(addr);
+        }
+    }
+
     if remote_hs.supports_extension {
         write_message(stream, &encode_ext_handshake(Some(raw_info_len))).await?;
     }
@@ -139,12 +167,13 @@ async fn negotiate_peer_extensions(
     Ok(PeerSessionInit {
         remote_hs,
         num_pieces,
+        piece_length,
         have_rx,
         private_torrent,
+        dl_limiter,
+        ul_limiter,
     })
 }
-
-const MAX_IN_FLIGHT_PIECES: usize = 3;
 
 async fn claim_and_request_piece<W: tokio::io::AsyncWrite + Unpin>(
     swarm: &Arc<Mutex<SwarmState>>,
@@ -152,6 +181,7 @@ async fn claim_and_request_piece<W: tokio::io::AsyncWrite + Unpin>(
     in_flight: &[ActivePiece],
     writer: &mut W,
 ) -> Result<Option<ActivePiece>> {
+    let exclude: Vec<usize> = in_flight.iter().map(|p| p.idx).collect();
     let claim = {
         let mut g = swarm.lock().await;
         let missing_cnt = (0..g.store.num_pieces())
@@ -160,8 +190,7 @@ async fn claim_and_request_piece<W: tokio::io::AsyncWrite + Unpin>(
             })
             .count();
         let SwarmState { store, rarity, .. } = &mut *g;
-        let candidate = store.claim_for_peer(peer_have, rarity, missing_cnt == 0);
-        candidate.filter(|(idx, _, _)| !in_flight.iter().any(|p| p.idx == *idx))
+        store.claim_for_peer_excluding(peer_have, rarity, missing_cnt == 0, &exclude)
     };
 
     let Some((idx, offset, len)) = claim else {
@@ -244,9 +273,32 @@ async fn mark_peer_pieces_and_interest<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn refresh_interest_if_satisfied<W: tokio::io::AsyncWrite + Unpin>(
+    swarm: &Arc<Mutex<SwarmState>>,
+    peer_have: &[bool],
+    am_interested: &mut bool,
+    writer: &mut W,
+) -> Result<()> {
+    if !*am_interested {
+        return Ok(());
+    }
+    let still_interested = {
+        let g = swarm.lock().await;
+        peer_have.iter().enumerate().any(|(i, &has)| {
+            has && g.store.is_wanted(i) && g.store.status(i) != stacy_core::PieceStatus::Verified
+        })
+    };
+    if !still_interested {
+        *am_interested = false;
+        write_message(writer, &PeerMessage::NotInterested).await?;
+    }
+    Ok(())
+}
+
 async fn handle_piece_block(
     swarm: &Arc<Mutex<SwarmState>>,
     in_flight: &mut Vec<ActivePiece>,
+    dl_limiter: &RateLimiter,
     index: u32,
     begin: u32,
     data: &[u8],
@@ -255,16 +307,23 @@ async fn handle_piece_block(
     let Some(pos) = in_flight.iter().position(|p| p.idx == index as usize) else {
         return Ok(());
     };
+    if !begin.is_multiple_of(BLOCK_SIZE) {
+        return Ok(());
+    }
 
     let b_idx = begin / BLOCK_SIZE;
     let start = begin as usize;
     let is_complete = {
         let active = &mut in_flight[pos];
+        let expected_block_len =
+            BLOCK_SIZE.min((active.len.saturating_sub(begin as u64)) as u32) as usize;
+        if data.len() != expected_block_len {
+            return Ok(());
+        }
         if let Some(end) = start.checked_add(data.len())
             && end <= active.buf.len()
         {
-            let dl_lim = swarm.lock().await.dl_limiter.clone();
-            dl_lim.acquire(data.len()).await;
+            dl_limiter.acquire(data.len()).await;
             *session_dl_bytes += data.len() as u64;
             active.buf[start..end].copy_from_slice(data);
             active.received_blocks.insert(b_idx);
@@ -298,16 +357,27 @@ async fn handle_piece_block(
     Ok(())
 }
 
-async fn serve_piece_request<W: tokio::io::AsyncWrite + Unpin>(
-    swarm: &Arc<Mutex<SwarmState>>,
-    writer: &mut W,
-    am_choking: bool,
-    supports_fast: bool,
+#[derive(Clone, Copy)]
+struct BlockReq {
     index: u32,
     begin: u32,
     length: u32,
+}
+
+async fn serve_piece_request<W: tokio::io::AsyncWrite + Unpin>(
+    swarm: &Arc<Mutex<SwarmState>>,
+    writer: &mut W,
+    ul_limiter: &RateLimiter,
+    am_choking: bool,
+    supports_fast: bool,
+    req: BlockReq,
 ) -> Result<()> {
-    if am_choking {
+    let BlockReq {
+        index,
+        begin,
+        length,
+    } = req;
+    if am_choking || length == 0 || length > 128 * 1024 {
         if supports_fast {
             write_message(
                 writer,
@@ -321,26 +391,24 @@ async fn serve_piece_request<W: tokio::io::AsyncWrite + Unpin>(
         }
         return Ok(());
     }
-    if length > 128 * 1024 {
-        return Ok(());
-    }
 
     let maybe_chunk = {
         let g = swarm.lock().await;
         let idx = index as usize;
         if g.store.status(idx) == stacy_core::PieceStatus::Verified
             && let Some((p_off, p_len)) = g.store.layout().piece_range(idx)
-            && (begin as u64) + (length as u64) <= p_len
+            && let Some(req_end) = (begin as u64).checked_add(length as u64)
+            && req_end <= p_len
         {
-            Some((g.disk.clone(), p_off + begin as u64, g.ul_limiter.clone()))
+            Some((g.disk.clone(), p_off + begin as u64))
         } else {
             None
         }
     };
 
-    if let Some((disk, abs_off, ul_lim)) = maybe_chunk {
+    if let Some((disk, abs_off)) = maybe_chunk {
         let block = disk.read_at_async(abs_off, length as usize).await?;
-        ul_lim.acquire(block.len()).await;
+        ul_limiter.acquire(block.len()).await;
         let sent_len = block.len() as u64;
         write_message(
             writer,
@@ -354,6 +422,16 @@ async fn serve_piece_request<W: tokio::io::AsyncWrite + Unpin>(
         let mut g = swarm.lock().await;
         g.uploaded_bytes += sent_len;
         g.progress.add_uploaded_bytes(sent_len);
+    } else if supports_fast {
+        write_message(
+            writer,
+            &PeerMessage::RejectRequest {
+                index,
+                begin,
+                length,
+            },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -407,24 +485,37 @@ pub(super) async fn run_peer_session(
     swarm: Arc<Mutex<SwarmState>>,
     mut stream: PeerStream,
     outbound: bool,
+    peer_addr: Option<SocketAddr>,
     pex_tx: Option<mpsc::Sender<SocketAddr>>,
 ) -> Result<()> {
-    {
-        let mut g = swarm.lock().await;
-        g.active_peers += 1;
-        g.progress.set_connections(g.active_peers);
-    }
+    let (active_peers_atomic, peer_slot_freed, progress_handle) = {
+        let g = swarm.lock().await;
+        let cnt = g.active_peers.fetch_add(1, Ordering::Relaxed) + 1;
+        g.progress.set_connections(cnt);
+        (
+            Arc::clone(&g.active_peers),
+            Arc::clone(&g.peer_slot_freed),
+            g.progress.clone(),
+        )
+    };
     let _guard = PeerDisconnectGuard {
-        swarm: Arc::clone(&swarm),
+        active_peers: active_peers_atomic.clone(),
+        peer_slot_freed,
+        progress: progress_handle,
     };
 
     let PeerSessionInit {
         remote_hs,
         num_pieces,
+        piece_length,
         mut have_rx,
         private_torrent,
-    } = negotiate_peer_extensions(&swarm, &mut stream, outbound).await?;
+        dl_limiter,
+        ul_limiter,
+    } = negotiate_peer_extensions(&swarm, &mut stream, outbound, peer_addr).await?;
 
+    let max_in_flight_pieces =
+        ((64 * BLOCK_SIZE as u64) / piece_length.max(1)).clamp(1, 3) as usize;
     let mut am_choking = false;
     let mut peer_have = vec![false; num_pieces];
     let mut peer_choking = true;
@@ -436,18 +527,24 @@ pub(super) async fn run_peer_session(
     let mut pex_tick = tokio::time::interval(Duration::from_secs(60));
     pex_tick.tick().await;
     let mut session_dl_bytes: u64 = 0;
-    let mut in_flight: Vec<ActivePiece> = Vec::with_capacity(MAX_IN_FLIGHT_PIECES);
+    let mut in_flight: Vec<ActivePiece> = Vec::with_capacity(max_in_flight_pieces);
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     let loop_res: Result<()> = loop {
-        while !peer_choking && in_flight.len() < MAX_IN_FLIGHT_PIECES {
+        while !peer_choking && in_flight.len() < max_in_flight_pieces {
             match claim_and_request_piece(&swarm, &peer_have, &in_flight, &mut writer).await {
                 Ok(Some(piece)) => in_flight.push(piece),
                 Ok(None) => break,
                 Err(e) => {
+                    let mut g = swarm.lock().await;
                     for p in in_flight.drain(..) {
-                        swarm.lock().await.store.mark_missing(p.idx);
+                        g.store.mark_missing(p.idx);
+                    }
+                    for (i, &has) in peer_have.iter().enumerate() {
+                        if has && i < g.rarity.len() {
+                            g.rarity[i] = g.rarity[i].saturating_sub(1);
+                        }
                     }
                     return Err(e);
                 }
@@ -456,7 +553,7 @@ pub(super) async fn run_peer_session(
 
         tokio::select! {
             _ = choke_tick.tick() => {
-                let active_peers = swarm.lock().await.active_peers;
+                let active_peers = active_peers_atomic.load(Ordering::Relaxed);
                 // In larger swarms, rotate choking for idle peers unless optimistically selected.
                 if active_peers > 4 {
                     let keep_unchoked = session_dl_bytes > 0 || rand::rng().random_bool(0.25);
@@ -492,15 +589,26 @@ pub(super) async fn run_peer_session(
                     }
                 }
             }
-            Ok(have_idx) = have_rx.recv() => {
-                if let Some(pos) = in_flight.iter().position(|p| p.idx == have_idx as usize) {
-                    let completed_elsewhere = in_flight.swap_remove(pos);
-                    if let Err(e) = cancel_unreceived_blocks(&completed_elsewhere, &mut writer).await {
-                        break Err(e);
+            recv_res = have_rx.recv() => {
+                match recv_res {
+                    Ok(have_idx) => {
+                        if let Some(pos) = in_flight.iter().position(|p| p.idx == have_idx as usize) {
+                            let completed_elsewhere = in_flight.swap_remove(pos);
+                            if let Err(e) = cancel_unreceived_blocks(&completed_elsewhere, &mut writer).await {
+                                break Err(e);
+                            }
+                        }
+                        if let Err(e) = write_message(&mut writer, &PeerMessage::Have(have_idx)).await {
+                            break Err(e);
+                        }
+                        if let Err(e) = refresh_interest_if_satisfied(&swarm, &peer_have, &mut am_interested, &mut writer).await {
+                            break Err(e);
+                        }
                     }
-                }
-                if let Err(e) = write_message(&mut writer, &PeerMessage::Have(have_idx)).await {
-                    break Err(e);
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!("Peer broadcast receiver lagged by {skipped} Have events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break Ok(()),
                 }
             }
             msg_res = tokio::time::timeout(Duration::from_secs(45), read_message(&mut reader)) => {
@@ -532,8 +640,15 @@ pub(super) async fn run_peer_session(
                         Ok(())
                     }
                     PeerMessage::HaveNone => {
-                        peer_have.fill(false);
-                        Ok(())
+                        let mut g = swarm.lock().await;
+                        for (i, has) in peer_have.iter_mut().enumerate() {
+                            if *has && i < g.rarity.len() {
+                                g.rarity[i] = g.rarity[i].saturating_sub(1);
+                                *has = false;
+                            }
+                        }
+                        drop(g);
+                        refresh_interest_if_satisfied(&swarm, &peer_have, &mut am_interested, &mut writer).await
                     }
                     PeerMessage::HaveAll => {
                         mark_peer_pieces_and_interest(
@@ -577,22 +692,27 @@ pub(super) async fn run_peer_session(
                         handle_piece_block(
                             &swarm,
                             &mut in_flight,
+                            &dl_limiter,
                             index,
                             begin,
                             &data,
                             &mut session_dl_bytes,
                         )
-                        .await
+                        .await?;
+                        refresh_interest_if_satisfied(&swarm, &peer_have, &mut am_interested, &mut writer).await
                     }
                     PeerMessage::Request { index, begin, length } => {
                         serve_piece_request(
                             &swarm,
                             &mut writer,
+                            &ul_limiter,
                             am_choking,
                             remote_hs.supports_fast,
-                            index,
-                            begin,
-                            length,
+                            BlockReq {
+                                index,
+                                begin,
+                                length,
+                            },
                         )
                         .await
                     }
@@ -616,24 +736,30 @@ pub(super) async fn run_peer_session(
         }
     };
 
-    if !in_flight.is_empty() {
+    {
         let mut g = swarm.lock().await;
         for p in in_flight {
             g.store.mark_missing(p.idx);
+        }
+        for (i, &has) in peer_have.iter().enumerate() {
+            if has && i < g.rarity.len() {
+                g.rarity[i] = g.rarity[i].saturating_sub(1);
+            }
         }
     }
     loop_res
 }
 
 struct PeerDisconnectGuard {
-    swarm: Arc<Mutex<SwarmState>>,
+    active_peers: Arc<AtomicUsize>,
+    peer_slot_freed: Arc<Notify>,
+    progress: ProgressHandle,
 }
 
 impl Drop for PeerDisconnectGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.swarm.try_lock() {
-            g.active_peers = g.active_peers.saturating_sub(1);
-            g.progress.set_connections(g.active_peers);
-        }
+        let prev = self.active_peers.fetch_sub(1, Ordering::Relaxed);
+        self.progress.set_connections(prev.saturating_sub(1));
+        self.peer_slot_freed.notify_one();
     }
 }

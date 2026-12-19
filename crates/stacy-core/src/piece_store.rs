@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::Checksum;
 use crate::error::{Result, StacyError};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileSpan {
@@ -216,12 +219,23 @@ impl PieceStore {
         rarity: &[usize],
         allow_endgame: bool,
     ) -> Option<(usize, u64, u64)> {
+        self.claim_for_peer_excluding(peer_have, rarity, allow_endgame, &[])
+    }
+
+    /// Claims a piece for a BitTorrent peer while skipping any piece indices in `exclude`.
+    pub fn claim_for_peer_excluding(
+        &mut self,
+        peer_have: &[bool],
+        rarity: &[usize],
+        allow_endgame: bool,
+        exclude: &[usize],
+    ) -> Option<(usize, u64, u64)> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, st) in self.statuses.iter().enumerate() {
             if !self.wanted[idx] || *st != PieceStatus::Missing {
                 continue;
             }
-            if !peer_have.get(idx).copied().unwrap_or(false) {
+            if exclude.contains(&idx) || !peer_have.get(idx).copied().unwrap_or(false) {
                 continue;
             }
             let r = rarity.get(idx).copied().unwrap_or(usize::MAX);
@@ -238,6 +252,7 @@ impl PieceStore {
             for (idx, st) in self.statuses.iter().enumerate() {
                 if self.wanted[idx]
                     && *st == PieceStatus::InFlight
+                    && !exclude.contains(&idx)
                     && peer_have.get(idx).copied().unwrap_or(false)
                 {
                     let (off, len) = self.layout.piece_range(idx)?;
@@ -249,9 +264,16 @@ impl PieceStore {
     }
 
     pub fn verify_piece_data(&self, index: usize, data: &[u8]) -> Result<()> {
-        if let Some(expected) = self.layout.piece_hashes.get(index) {
-            expected.verify_bytes(data)?;
+        if self.layout.piece_hashes.is_empty() {
+            return Ok(());
         }
+        let expected = self.layout.piece_hashes.get(index).ok_or_else(|| {
+            StacyError::Protocol(format!(
+                "Missing expected hash for piece {index} (hashes len={})",
+                self.layout.piece_hashes.len()
+            ))
+        })?;
+        expected.verify_bytes(data)?;
         Ok(())
     }
 
@@ -272,9 +294,13 @@ impl PieceStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_path = path.with_extension("stacy.tmp");
-        std::fs::write(&tmp_path, json)?;
-        std::fs::rename(tmp_path, path)?;
+        let tmp_path = unique_tmp_state_path(path);
+        if let Err(e) =
+            std::fs::write(&tmp_path, json).and_then(|()| std::fs::rename(&tmp_path, path))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -282,9 +308,15 @@ impl PieceStore {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp_path = path.with_extension("stacy.tmp");
-        tokio::fs::write(&tmp_path, json).await?;
-        tokio::fs::rename(tmp_path, path).await?;
+        let tmp_path = unique_tmp_state_path(path);
+        if let Err(e) = tokio::fs::write(&tmp_path, json).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
+        if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -307,7 +339,8 @@ impl PieceStore {
     fn apply_state_bytes(&mut self, raw: &[u8]) -> Result<bool> {
         let state: StacyControlFile = serde_json::from_slice(raw)
             .map_err(|e| StacyError::Config(format!("Invalid .stacy resume file: {e}")))?;
-        if state.total_length != self.layout.total_length
+        if state.version != 1
+            || state.total_length != self.layout.total_length
             || state.piece_length != self.layout.piece_length
             || state.completed.len() != self.statuses.len()
         {
@@ -340,4 +373,14 @@ impl PieceStore {
     pub async fn remove_state_async(path: &Path) {
         let _ = tokio::fs::remove_file(path).await;
     }
+}
+
+fn unique_tmp_state_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state.stacy".to_string());
+    path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"))
 }

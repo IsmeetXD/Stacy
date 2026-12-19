@@ -111,10 +111,12 @@ pub fn format_count_with_commas(n: u64) -> String {
 }
 
 pub fn extract_display_label(raw: &str, max_len: usize) -> String {
+    let decoded;
     let candidate = if let Some(rest) = raw.split("dn=").nth(1)
         && raw.starts_with("magnet:")
     {
-        rest.split('&').next().unwrap_or(raw)
+        decoded = stacy_core::percent_decode(rest.split('&').next().unwrap_or(raw));
+        decoded.as_str()
     } else {
         let stripped = raw.split(['?', '#']).next().unwrap_or(raw);
         Path::new(stripped)
@@ -276,8 +278,17 @@ pub fn render_transfer_summary(
             c_coral(status_text, color)
         };
         let head_plain = format!("✓ {name}  {status_text}");
-        let head_styled = format!("{badge} {}  {status_label}", c_bright(&name, color));
-        out.push_str(&box_line(head_plain.chars().count(), &head_styled, color));
+        let head_chars = head_plain.chars().count();
+        let (name_disp, head_chars_final) = if head_chars > BOX_WIDTH - 4 {
+            let max_name = (BOX_WIDTH - 4).saturating_sub(4 + status_text.chars().count());
+            let clipped = truncate_middle(&name, max_name);
+            let len = format!("✓ {clipped}  {status_text}").chars().count();
+            (clipped, len)
+        } else {
+            (name, head_chars)
+        };
+        let head_styled = format!("{badge} {}  {status_label}", c_bright(&name_disp, color));
+        out.push_str(&box_line(head_chars_final, &head_styled, color));
         out.push('\n');
 
         let path_disp = truncate_middle(full_path, BOX_WIDTH - 15);
@@ -298,19 +309,26 @@ pub fn render_transfer_summary(
         let stats_plain = format!(
             "  Size:    {size_human} ({size_exact} B)  •  Avg: {avg_str}  •  Time: {time_str}"
         );
-        let stats_styled = format!(
-            "  {}  {} ({} B)  {}  {} {}  {}  {} {}",
-            c_muted("Size:  ", color),
-            c_bright(&size_human, color),
-            size_exact,
-            c_muted("•", color),
-            c_muted("Avg:", color),
-            c_mint(&avg_str, color),
-            c_muted("•", color),
-            c_muted("Time:", color),
-            c_amber(&time_str, color)
-        );
-        out.push_str(&box_line(stats_plain.chars().count(), &stats_styled, color));
+        let stats_len = stats_plain.chars().count();
+        if stats_len <= BOX_WIDTH - 4 {
+            let stats_styled = format!(
+                "  {}  {} ({} B)  {}  {} {}  {}  {} {}",
+                c_muted("Size:  ", color),
+                c_bright(&size_human, color),
+                size_exact,
+                c_muted("•", color),
+                c_muted("Avg:", color),
+                c_mint(&avg_str, color),
+                c_muted("•", color),
+                c_muted("Time:", color),
+                c_amber(&time_str, color)
+            );
+            out.push_str(&box_line(stats_len, &stats_styled, color));
+        } else {
+            let clipped = truncate_middle(&stats_plain, BOX_WIDTH - 4);
+            let stats_styled = c_bright(&clipped, color);
+            out.push_str(&box_line(clipped.chars().count(), &stats_styled, color));
+        }
         out.push('\n');
 
         let mut detail_parts = vec![format!("GID: {}", &snap.gid[..8.min(snap.gid.len())])];

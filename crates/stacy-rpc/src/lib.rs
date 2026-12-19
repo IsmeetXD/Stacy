@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
 const MAX_MULTICALL_DEPTH: usize = 1;
 const MAX_BATCH_SIZE: usize = 64;
+const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 
 use axum::Router;
 use axum::extract::State;
@@ -15,13 +15,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stacy_core::{
-    GlobalStats, JobManager, JobSnapshot, JobSpec, JobStatus, Result, StacyError, TransferOptions,
-    parse_speed_limit,
+    Checksum, GlobalStats, JobManager, JobSnapshot, JobSpec, JobStatus, Result, StacyError,
+    TransferOptions, parse_speed_limit, sanitize_filename,
 };
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use url::Url;
 
 #[derive(Debug, Clone)]
 pub struct RpcConfig {
@@ -100,8 +103,9 @@ pub fn build_rpc_router(manager: Arc<JobManager>, config: RpcConfig) -> Router {
 }
 
 fn generate_session_id() -> String {
-    let hi = RandomState::new().hash_one(std::process::id());
-    let lo = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64);
+    let mut rng = rand::rng();
+    let hi: u64 = rng.random();
+    let lo: u64 = rng.random();
     format!("stacy-{hi:016x}{lo:016x}")
 }
 
@@ -209,16 +213,23 @@ fn is_ws_origin_allowed(headers: &HeaderMap, allow_origin_all: bool) -> bool {
     let Ok(origin_str) = origin_val.to_str() else {
         return false;
     };
-    let origin_authority = origin_str
-        .strip_prefix("http://")
-        .or_else(|| origin_str.strip_prefix("https://"))
-        .or_else(|| origin_str.strip_prefix("ws://"))
-        .or_else(|| origin_str.strip_prefix("wss://"))
-        .and_then(|rest| rest.split('/').next())
-        .filter(|auth| !auth.is_empty());
-
-    let Some(origin_auth) = origin_authority else {
+    let Ok(origin_url) = Url::parse(origin_str) else {
         return false;
+    };
+    if !matches!(
+        origin_url.scheme().to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) || !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+    {
+        return false;
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let origin_auth = match origin_url.port() {
+        Some(p) => format!("{origin_host}:{p}"),
+        None => origin_host.to_string(),
     };
     let Some(host_auth) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -235,7 +246,9 @@ async fn handle_ws_rpc(
         return (StatusCode::FORBIDDEN, "WebSocket origin not allowed").into_response();
     }
     let bearer_ok = check_bearer_header(&headers, state.secret.as_deref());
-    ws.on_upgrade(move |socket| run_ws_session(socket, state, bearer_ok))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| run_ws_session(socket, state, bearer_ok))
         .into_response()
 }
 
@@ -247,15 +260,21 @@ async fn run_ws_session(socket: WebSocket, state: RpcState, bearer_ok: bool) {
     loop {
         tokio::select! {
             ev = events.recv(), if ws_authed => {
-                if let Ok(event) = ev {
-                    let note = json!({
-                        "jsonrpc": "2.0",
-                        "method": event.method,
-                        "params": [{ "gid": event.gid }]
-                    });
-                    if sender.send(Message::Text(note.to_string().into())).await.is_err() {
-                        break;
+                match ev {
+                    Ok(event) => {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": event.method,
+                            "params": [{ "gid": event.gid }]
+                        });
+                        if sender.send(Message::Text(note.to_string().into())).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!("RPC WS client lagged by {skipped} events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             msg = receiver.next() => {
@@ -471,10 +490,13 @@ async fn dispatch_method(
             let Some(uris_val) = params.first().and_then(|v| v.as_array()) else {
                 return JsonRpcResponse::err(id, -32602, "Expected URIs array as first param");
             };
-            let uris: Vec<String> = uris_val
+            let Some(uris) = uris_val
                 .iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect();
+                .map(|v| v.as_str().map(ToString::to_string))
+                .collect::<Option<Vec<String>>>()
+            else {
+                return JsonRpcResponse::err(id, -32602, "All URIs entries must be strings");
+            };
             if uris.is_empty() {
                 return JsonRpcResponse::err(id, -32602, "URIs array cannot be empty");
             }
@@ -483,7 +505,10 @@ async fn dispatch_method(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let opts = apply_rpc_options(base_opts, params.get(1));
+            let opts = match apply_rpc_options(base_opts, params.get(1)) {
+                Ok(o) => o,
+                Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+            };
             let spec = if uris.len() == 1 && uris[0].starts_with("magnet:") {
                 JobSpec::Magnet {
                     uri: uris[0].clone(),
@@ -503,7 +528,10 @@ async fn dispatch_method(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let opts = apply_rpc_options(base_opts, params.get(2));
+            let opts = match apply_rpc_options(base_opts, params.get(2)) {
+                Ok(o) => o,
+                Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+            };
             let gid = state.manager.enqueue(
                 JobSpec::TorrentBytes {
                     data_base64: b64.to_string(),
@@ -521,7 +549,10 @@ async fn dispatch_method(
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let opts = apply_rpc_options(base_opts, params.get(1));
+            let opts = match apply_rpc_options(base_opts, params.get(1)) {
+                Ok(o) => o,
+                Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+            };
             let gid = state.manager.enqueue(
                 JobSpec::MetalinkBytes {
                     data_base64: b64.to_string(),
@@ -604,7 +635,7 @@ async fn dispatch_method(
                     let val = if is_aria2 {
                         format_aria2_status(&snap, state.manager.job_dir(gid), keys.as_deref())
                     } else {
-                        serde_json::to_value(snap).unwrap()
+                        serde_json::to_value(snap).unwrap_or(Value::Null)
                     };
                     JsonRpcResponse::ok(id, val)
                 }
@@ -649,7 +680,7 @@ async fn dispatch_method(
                         .collect(),
                 )
             } else {
-                serde_json::to_value(list).unwrap()
+                serde_json::to_value(list).unwrap_or(Value::Null)
             };
             JsonRpcResponse::ok(id, val)
         }
@@ -668,7 +699,7 @@ async fn dispatch_method(
                         .collect(),
                 )
             } else {
-                serde_json::to_value(sliced).unwrap()
+                serde_json::to_value(sliced).unwrap_or(Value::Null)
             };
             JsonRpcResponse::ok(id, val)
         }
@@ -692,7 +723,7 @@ async fn dispatch_method(
                         .collect(),
                 )
             } else {
-                serde_json::to_value(sliced).unwrap()
+                serde_json::to_value(sliced).unwrap_or(Value::Null)
             };
             JsonRpcResponse::ok(id, val)
         }
@@ -701,7 +732,7 @@ async fn dispatch_method(
             let val = if is_aria2 {
                 format_aria2_global_stat(&stats)
             } else {
-                serde_json::to_value(stats).unwrap()
+                serde_json::to_value(stats).unwrap_or(Value::Null)
             };
             JsonRpcResponse::ok(id, val)
         }
@@ -710,14 +741,20 @@ async fn dispatch_method(
                 return JsonRpcResponse::err(id, -32602, "Expected gid");
             };
             let obj = params.get(1).and_then(|v| v.as_object());
-            let dl = obj
-                .and_then(|m| m.get("max-download-limit"))
-                .and_then(|v| v.as_str())
-                .and_then(parse_speed_limit);
-            let ul = obj
-                .and_then(|m| m.get("max-upload-limit"))
-                .and_then(|v| v.as_str())
-                .and_then(parse_speed_limit);
+            let dl = match obj.and_then(|m| m.get("max-download-limit")) {
+                Some(v) => match parse_rpc_speed_value(v) {
+                    Ok(limit) => Some(limit),
+                    Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+                },
+                None => None,
+            };
+            let ul = match obj.and_then(|m| m.get("max-upload-limit")) {
+                Some(v) => match parse_rpc_speed_value(v) {
+                    Ok(limit) => Some(limit),
+                    Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+                },
+                None => None,
+            };
             match state.manager.update_options(gid, dl, ul) {
                 Ok(()) => JsonRpcResponse::ok(id, Value::String("OK".to_string())),
                 Err(e) => JsonRpcResponse::err(id, 1, e.to_string()),
@@ -730,7 +767,10 @@ async fn dispatch_method(
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                apply_rpc_options(current, params.first())
+                match apply_rpc_options(current, params.first()) {
+                    Ok(o) => o,
+                    Err(msg) => return JsonRpcResponse::err(id, -32602, msg),
+                }
             };
             state
                 .manager
@@ -749,43 +789,57 @@ async fn dispatch_method(
     }
 }
 
-fn apply_rpc_options(mut opts: TransferOptions, val: Option<&Value>) -> TransferOptions {
+fn parse_rpc_speed_value(val: &Value) -> std::result::Result<u64, String> {
+    if let Some(n) = val.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = val.as_str() {
+        return parse_speed_limit(s).ok_or_else(|| format!("Invalid speed limit '{s}'"));
+    }
+    Err("Speed limit must be a string or non-negative integer".to_string())
+}
+
+fn parse_rpc_bool(val: &Value) -> Option<bool> {
+    val.as_bool()
+        .or_else(|| val.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+}
+
+fn apply_rpc_options(
+    mut opts: TransferOptions,
+    val: Option<&Value>,
+) -> std::result::Result<TransferOptions, String> {
     let Some(map) = val.and_then(|v| v.as_object()) else {
-        return opts;
+        return Ok(opts);
     };
     if let Some(dir) = map.get("dir").and_then(|v| v.as_str()) {
+        if dir.contains('\0') {
+            return Err("Invalid dir option".to_string());
+        }
         opts.dir = dir.into();
     }
     if let Some(out) = map.get("out").and_then(|v| v.as_str()) {
-        opts.out = Some(out.to_string());
+        let clean = sanitize_filename(out).map_err(|e| e.to_string())?;
+        opts.out = Some(clean);
     }
-    if let Some(dl) = map
-        .get("max-download-limit")
-        .and_then(|v| v.as_str())
-        .and_then(parse_speed_limit)
-    {
-        opts.max_download_limit = dl;
+    if let Some(v) = map.get("max-download-limit") {
+        opts.max_download_limit = parse_rpc_speed_value(v)?;
     }
-    if let Some(ul) = map
-        .get("max-upload-limit")
-        .and_then(|v| v.as_str())
-        .and_then(parse_speed_limit)
-    {
-        opts.max_upload_limit = ul;
+    if let Some(v) = map.get("max-upload-limit") {
+        opts.max_upload_limit = parse_rpc_speed_value(v)?;
     }
     if let Some(split) = map.get("split").and_then(|v| {
         v.as_str()
             .and_then(|s| s.parse::<usize>().ok())
             .or_else(|| v.as_u64().map(|n| n as usize))
     }) {
-        opts.split = split.max(1);
+        opts.split = split.clamp(1, 64);
     }
     if let Some(conn) = map.get("max-connection-per-server").and_then(|v| {
         v.as_str()
             .and_then(|s| s.parse::<usize>().ok())
             .or_else(|| v.as_u64().map(|n| n as usize))
     }) {
-        opts.max_connection_per_server = conn.max(1);
+        opts.max_connection_per_server = conn.clamp(1, 64);
     }
     if let Some(ua) = map.get("user-agent").and_then(|v| v.as_str()) {
         opts.user_agent = ua.to_string();
@@ -797,10 +851,16 @@ fn apply_rpc_options(mut opts: TransferOptions, val: Option<&Value>) -> Transfer
             Some(proxy.to_string())
         };
     }
-    if let Some(allow_ow) = map.get("allow-overwrite").and_then(|v| v.as_str()) {
-        opts.allow_overwrite = allow_ow == "true";
+    if let Some(allow_ow) = map.get("allow-overwrite").and_then(parse_rpc_bool) {
+        opts.allow_overwrite = allow_ow;
     }
-    opts
+    if let Some(cont) = map.get("continue").and_then(parse_rpc_bool) {
+        opts.auto_continue = cont;
+    }
+    if let Some(cs) = map.get("checksum").and_then(|v| v.as_str()) {
+        opts.checksum = Some(Checksum::parse(cs).map_err(|e| e.to_string())?);
+    }
+    Ok(opts)
 }
 
 fn parse_keys_filter(val: Option<&Value>) -> Option<Vec<String>> {

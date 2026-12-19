@@ -182,5 +182,23 @@ async fn test_cli_input_file_batch_and_missing_args_exit_code() {
     .unwrap();
     assert_eq!(no_args.status.code(), Some(2));
 
+    // Invalid config value in stacy.toml fails cleanly with non-zero exit code
+    let bad_conf = dir.join("bad_stacy.toml");
+    std::fs::write(&bad_conf, "max_download_limit = \"invalid-unit\"\n").unwrap();
+    let bad_conf_arg = bad_conf.to_string_lossy().to_string();
+    let bad_conf_out = tokio::task::spawn_blocking(move || {
+        Command::new(stacy_bin())
+            .args([
+                "--conf-path",
+                &bad_conf_arg,
+                "https://example.com/never.bin",
+            ])
+            .output()
+            .expect("run stacy invalid config")
+    })
+    .await
+    .unwrap();
+    assert!(!bad_conf_out.status.success());
+
     let _ = std::fs::remove_dir_all(dir);
 }

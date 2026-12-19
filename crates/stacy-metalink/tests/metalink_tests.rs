@@ -164,3 +164,72 @@ async fn test_metalink_corrupted_chunk_failover_and_os_language_ranking() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn test_metalink_xml_entities_piece_order_and_nested_fallback() {
+    let payload = b"metalink-entity-nested-payload".to_vec();
+    let expected_sha = hash_bytes(HashAlgorithm::Sha256, &payload);
+
+    let payload_c = payload.clone();
+    let app = Router::new().route(
+        "/dl",
+        get(move || {
+            let body = payload_c.clone();
+            async move { (StatusCode::OK, body) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<metalink version="3.0" xmlns="http://www.metalinker.org/">
+  <files>
+    <file name="nested/dir/item.bin">
+      <verification>
+        <hash type="sha256">{expected_sha}</hash>
+        <pieces length="15" type="sha256">
+          <hash piece="1">bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</hash>
+          <hash piece="0">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</hash>
+        </pieces>
+      </verification>
+      <resources>
+        <url type="http" preference="90">http://{addr}/dl?a=1&amp;b=2</url>
+      </resources>
+    </file>
+  </files>
+</metalink>"#
+    );
+
+    let doc = parse_metalink(&xml).unwrap();
+    assert_eq!(
+        doc.files[0].urls[0].url,
+        format!("http://{addr}/dl?a=1&b=2")
+    );
+    assert_eq!(
+        doc.files[0].pieces.as_ref().unwrap().hashes[0].hex,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("stacy_ml_nested_{ns}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = TransferOptions {
+        dir: dir.clone(),
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(false);
+    download_metalink(&doc, &opts, &ProgressHandle::new(rx))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(dir.join("nested/dir/item.bin")).unwrap(),
+        payload
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

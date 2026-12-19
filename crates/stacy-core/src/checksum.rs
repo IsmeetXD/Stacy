@@ -38,6 +38,15 @@ impl HashAlgorithm {
             Self::Sha512 => 4,
         }
     }
+
+    pub fn expected_hex_len(self) -> usize {
+        match self {
+            Self::Md5 => 32,
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+            Self::Sha512 => 128,
+        }
+    }
 }
 
 impl fmt::Display for HashAlgorithm {
@@ -79,9 +88,10 @@ impl Checksum {
             StacyError::Config(format!("Unsupported hash algorithm '{algo_str}'"))
         })?;
         let hex_val = val.trim().to_ascii_lowercase();
-        if hex_val.is_empty() || !hex_val.chars().all(|c| c.is_ascii_hexdigit()) {
+        let expected_len = algorithm.expected_hex_len();
+        if hex_val.len() != expected_len || !hex_val.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(StacyError::Config(format!(
-                "Invalid hex digest in checksum '{spec}'"
+                "Invalid hex digest in checksum '{spec}' (expected {expected_len} hex chars for {algorithm})"
             )));
         }
         Ok(Self::new(algorithm, hex_val))

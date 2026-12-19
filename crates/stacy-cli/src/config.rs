@@ -2,9 +2,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use stacy_core::{
-    BtEncryptionMode, FollowTorrentMode, Result, StacyError, TransferOptions, home_dir,
-    parse_speed_limit,
+    AllocationMode, BtEncryptionMode, FollowTorrentMode, Result, StacyError, TransferOptions,
+    home_dir, parse_speed_limit,
 };
+
+use crate::overrides::expand_tilde;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct FileConfig {
@@ -15,13 +17,24 @@ pub struct FileConfig {
     pub max_download_limit: Option<String>,
     pub max_upload_limit: Option<String>,
     pub disk_cache: Option<String>,
+    pub allocation_mode: Option<AllocationMode>,
+    pub auto_continue: Option<bool>,
+    pub allow_overwrite: Option<bool>,
+    pub retries: Option<usize>,
+    pub timeout_secs: Option<u64>,
     pub check_certificate: Option<bool>,
+    pub ca_certificate: Option<PathBuf>,
     pub client_cert: Option<PathBuf>,
     pub user_agent: Option<String>,
     pub proxy: Option<String>,
+    pub load_cookies: Option<PathBuf>,
     pub save_cookies: Option<PathBuf>,
+    pub use_netrc: Option<bool>,
+    pub netrc_path: Option<PathBuf>,
     pub ftp_pasv: Option<bool>,
     pub ftps_implicit: Option<bool>,
+    pub ssh_key: Option<PathBuf>,
+    pub ssh_strict_host_key: Option<bool>,
     pub enable_dht: Option<bool>,
     pub bt_listen_port: Option<u16>,
     pub bt_max_peers: Option<usize>,
@@ -31,9 +44,12 @@ pub struct FileConfig {
     pub seed_time: Option<u64>,
     pub seed_ratio: Option<f64>,
     pub follow_torrent: Option<FollowTorrentMode>,
+    pub metalink_location: Option<Vec<String>>,
+    pub metalink_preferred_protocol: Option<String>,
     pub metalink_os: Option<String>,
     pub metalink_language: Option<String>,
     pub rpc_listen_port: Option<u16>,
+    pub rpc_listen_all: Option<bool>,
     pub rpc_secret: Option<String>,
     pub rpc_allow_origin_all: Option<bool>,
 }
@@ -66,39 +82,55 @@ pub fn load_file_config(path: &Path) -> Result<FileConfig> {
         .map_err(|e| StacyError::Config(format!("Invalid config {}: {e}", path.display())))
 }
 
-pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) {
+pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) -> Result<()> {
     if let Some(ref d) = cfg.dir {
-        opts.dir = d.clone();
+        opts.dir = expand_tilde(d);
     }
     if let Some(s) = cfg.split {
-        opts.split = s;
+        opts.split = s.clamp(1, 64);
     }
     if let Some(x) = cfg.max_connection_per_server {
-        opts.max_connection_per_server = x;
+        opts.max_connection_per_server = x.clamp(1, 64);
     }
     if let Some(j) = cfg.max_concurrent_downloads {
-        opts.max_concurrent_downloads = j;
+        opts.max_concurrent_downloads = j.max(1);
     }
-    if let Some(ref dl) = cfg.max_download_limit
-        && let Some(val) = parse_speed_limit(dl)
-    {
-        opts.max_download_limit = val;
+    if let Some(ref dl) = cfg.max_download_limit {
+        opts.max_download_limit = parse_speed_limit(dl)
+            .ok_or_else(|| StacyError::Config(format!("Invalid max_download_limit: {dl}")))?;
     }
-    if let Some(ref ul) = cfg.max_upload_limit
-        && let Some(val) = parse_speed_limit(ul)
-    {
-        opts.max_upload_limit = val;
+    if let Some(ref ul) = cfg.max_upload_limit {
+        opts.max_upload_limit = parse_speed_limit(ul)
+            .ok_or_else(|| StacyError::Config(format!("Invalid max_upload_limit: {ul}")))?;
     }
-    if let Some(ref dc) = cfg.disk_cache
-        && let Some(val) = parse_speed_limit(dc)
-    {
-        opts.disk_cache_bytes = val as usize;
+    if let Some(ref dc) = cfg.disk_cache {
+        opts.disk_cache_bytes = parse_speed_limit(dc)
+            .ok_or_else(|| StacyError::Config(format!("Invalid disk_cache: {dc}")))?
+            as usize;
+    }
+    if let Some(am) = cfg.allocation_mode {
+        opts.allocation_mode = am;
+    }
+    if let Some(ac) = cfg.auto_continue {
+        opts.auto_continue = ac;
+    }
+    if let Some(ao) = cfg.allow_overwrite {
+        opts.allow_overwrite = ao;
+    }
+    if let Some(r) = cfg.retries {
+        opts.retries = r;
+    }
+    if let Some(t) = cfg.timeout_secs {
+        opts.timeout_secs = t.max(1);
     }
     if let Some(cc) = cfg.check_certificate {
         opts.check_certificate = cc;
     }
+    if let Some(ref ca) = cfg.ca_certificate {
+        opts.ca_certificate = Some(expand_tilde(ca));
+    }
     if let Some(ref cert) = cfg.client_cert {
-        opts.client_cert = Some(cert.clone());
+        opts.client_cert = Some(expand_tilde(cert));
     }
     if let Some(ref ua) = cfg.user_agent {
         opts.user_agent = ua.clone();
@@ -106,14 +138,29 @@ pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) {
     if let Some(ref p) = cfg.proxy {
         opts.proxy = Some(p.clone());
     }
+    if let Some(ref lc) = cfg.load_cookies {
+        opts.load_cookies = Some(expand_tilde(lc));
+    }
     if let Some(ref sc) = cfg.save_cookies {
-        opts.save_cookies = Some(sc.clone());
+        opts.save_cookies = Some(expand_tilde(sc));
+    }
+    if let Some(un) = cfg.use_netrc {
+        opts.use_netrc = un;
+    }
+    if let Some(ref np) = cfg.netrc_path {
+        opts.netrc_path = Some(expand_tilde(np));
     }
     if let Some(pasv) = cfg.ftp_pasv {
         opts.ftp_pasv = pasv;
     }
     if let Some(imp) = cfg.ftps_implicit {
         opts.ftps_implicit = imp;
+    }
+    if let Some(ref sk) = cfg.ssh_key {
+        opts.ssh_key = Some(expand_tilde(sk));
+    }
+    if let Some(strict) = cfg.ssh_strict_host_key {
+        opts.ssh_strict_host_key = strict;
     }
     if let Some(d) = cfg.enable_dht {
         opts.enable_dht = d;
@@ -122,7 +169,7 @@ pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) {
         opts.bt_listen_port = p;
     }
     if let Some(m) = cfg.bt_max_peers {
-        opts.bt_max_peers = m;
+        opts.bt_max_peers = m.max(1);
     }
     if let Some(p) = cfg.dht_listen_port {
         opts.dht_listen_port = p;
@@ -142,10 +189,17 @@ pub fn apply_file_config(opts: &mut TransferOptions, cfg: &FileConfig) {
     if let Some(ft) = cfg.follow_torrent {
         opts.follow_torrent = ft;
     }
+    if let Some(ref locs) = cfg.metalink_location {
+        opts.metalink_location = locs.clone();
+    }
+    if let Some(ref mp) = cfg.metalink_preferred_protocol {
+        opts.metalink_preferred_protocol = Some(mp.clone());
+    }
     if let Some(ref os) = cfg.metalink_os {
         opts.metalink_os = Some(os.clone());
     }
     if let Some(ref lang) = cfg.metalink_language {
         opts.metalink_language = Some(lang.clone());
     }
+    Ok(())
 }
