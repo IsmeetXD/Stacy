@@ -90,9 +90,11 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
+          copyback: false
           prepare: |
             pkg install -y rust cmake perl5 pkgconf
           run: |
+            trap 'rm -rf target' EXIT
             cargo test --workspace --locked
 
   live-smoke:
