@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 use stacy_core::{
     AllocationMode, BoxFuture, Checksum, DiskBackend, FileSpan, HashAlgorithm, JobManager,
@@ -346,7 +348,10 @@ fn test_piece_store_truncated_hashes_and_endgame_exclusion() {
 
 #[tokio::test]
 async fn test_job_manager_unpause_keeps_global_rate_limiter() {
-    struct CountingRunner;
+    struct CountingRunner {
+        attempts: Arc<AtomicUsize>,
+        first_started: Arc<Notify>,
+    }
     impl JobRunner for CountingRunner {
         fn run_job(
             &self,
@@ -354,35 +359,51 @@ async fn test_job_manager_unpause_keeps_global_rate_limiter() {
             _options: TransferOptions,
             progress: ProgressHandle,
         ) -> BoxFuture<'static, Result<()>> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let first_started = Arc::clone(&self.first_started);
             Box::pin(async move {
                 let mut rx = progress.cancel_receiver();
-                if !*rx.borrow() {
-                    let lim = progress.dl_limiter();
-                    lim.acquire(16_384).await;
-                    let start = std::time::Instant::now();
-                    lim.acquire(8_192).await;
-                    assert!(
-                        start.elapsed() >= std::time::Duration::from_millis(350),
-                        "global rate limiter must persist across unpause"
-                    );
-                    return Ok(());
+                if attempt == 0 {
+                    first_started.notify_one();
+                    if !*rx.borrow() {
+                        let _ = rx.changed().await;
+                    }
+                    return Err(stacy_core::StacyError::Cancelled);
                 }
-                let _ = rx.changed().await;
-                Err(stacy_core::StacyError::Cancelled)
+
+                let lim = progress.dl_limiter();
+                lim.acquire(16_384).await;
+                let start = std::time::Instant::now();
+                lim.acquire(8_192).await;
+                assert!(
+                    start.elapsed() >= std::time::Duration::from_millis(350),
+                    "global rate limiter must persist across unpause"
+                );
+                Ok(())
             })
         }
     }
 
-    let mgr = JobManager::new(Arc::new(CountingRunner), 2);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(Notify::new());
+    let mgr = JobManager::new(
+        Arc::new(CountingRunner {
+            attempts: Arc::clone(&attempts),
+            first_started: Arc::clone(&first_started),
+        }),
+        2,
+    );
     let gid = mgr.enqueue(
         JobSpec::Uris {
             uris: vec!["https://example.com/test.bin".to_string()],
         },
         TransferOptions::default(),
     );
+    first_started.notified().await;
     mgr.pause(&gid).unwrap();
     mgr.set_global_limits(16_384, 0);
     mgr.unpause(&gid).unwrap();
     let snaps = mgr.wait_all().await;
     assert_eq!(snaps[0].status, JobStatus::Complete);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

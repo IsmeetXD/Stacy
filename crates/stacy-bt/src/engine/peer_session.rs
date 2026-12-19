@@ -307,7 +307,8 @@ async fn handle_piece_block(
     let Some(pos) = in_flight.iter().position(|p| p.idx == index as usize) else {
         return Ok(());
     };
-    if !begin.is_multiple_of(BLOCK_SIZE) {
+    #[allow(clippy::manual_is_multiple_of)]
+    if begin % BLOCK_SIZE != 0 {
         return Ok(());
     }
 
