@@ -69,6 +69,13 @@ More:
 "
 }
 
+fn arg_takes_value(arg: &clap::Arg) -> bool {
+    matches!(
+        arg.get_action(),
+        clap::ArgAction::Set | clap::ArgAction::Append
+    ) || arg.get_num_args().is_some_and(|r| r.max_values() > 0)
+}
+
 fn enum_values_for_long(long: &str) -> Option<&'static [&'static str]> {
     match long {
         "file-allocation" => Some(&["none", "trunc", "prealloc"]),
@@ -164,7 +171,7 @@ pub(crate) fn render_completions(shell: CompletionShell) -> String {
                     .get_help()
                     .map(|h| escape_zsh_desc(&h.to_string()))
                     .unwrap_or_default();
-                let takes_val = arg.get_num_args().is_some_and(|r| r.max_values() > 0);
+                let takes_val = arg_takes_value(arg);
                 let repeatable = matches!(arg.get_action(), clap::ArgAction::Append);
                 let prefix = if repeatable { "*" } else { "" };
                 let val_action = if let Some(long) = arg.get_long() {
@@ -229,7 +236,7 @@ pub(crate) fn render_completions(shell: CompletionShell) -> String {
                         format!(" -r -f -a '{}'", vals.join(" "))
                     } else if is_file_option(long) || is_dir_option(long) {
                         " -r -F".to_string()
-                    } else if arg.get_num_args().is_some_and(|r| r.max_values() > 0) {
+                    } else if arg_takes_value(arg) {
                         " -r".to_string()
                     } else {
                         String::new()
@@ -341,6 +348,7 @@ mod tests {
         assert!(zsh.contains("\\:"));
         assert!(zsh.contains("(none trunc prealloc)"));
         assert!(zsh.contains("(auto require disable)"));
+        assert!(zsh.contains(":FILENAME: "));
         assert!(zsh.contains("*'"));
 
         let bash = render_completions(CompletionShell::Bash);
@@ -348,7 +356,8 @@ mod tests {
         assert!(bash.contains("compgen -d"));
 
         let fish = render_completions(CompletionShell::Fish);
-        assert!(fish.contains("-s x -l max-connection-per-server"));
+        assert!(fish.contains("-s x -l max-connection-per-server -r"));
+        assert!(fish.contains("-l out -r"));
         assert!(fish.contains("-a 'auto require disable'"));
 
         let ps = render_completions(CompletionShell::Powershell);
