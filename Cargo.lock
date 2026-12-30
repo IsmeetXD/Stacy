@@ -1883,7 +1883,7 @@ checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_core 0.10.1",
 ]
 
@@ -1982,7 +1982,7 @@ dependencies = [
  "delegate",
  "futures",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sha2",
  "thiserror",
  "tokio",
@@ -2281,7 +2281,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2341,9 +2341,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -2557,7 +2557,7 @@ dependencies = [
  "pkcs5",
  "pkcs8",
  "polyval",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_core 0.10.1",
  "rsa",
  "russh-cryptovec",
@@ -3135,7 +3135,7 @@ dependencies = [
  "futures",
  "hex",
  "num-bigint",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "serde",
  "serde_json",
@@ -3251,7 +3251,7 @@ version = "0.0.6"
 dependencies = [
  "axum",
  "futures",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "stacy-core",
@@ -3265,7 +3265,7 @@ dependencies = [
 name = "stacy-sftp"
 version = "0.0.6"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "russh",
  "russh-sftp",
  "stacy-core",
