@@ -9,11 +9,22 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 ## Key Highlights
 
 - **Cross-Platform & Multi-Architecture:** First-class prebuilt binaries, containers, and native packages for **macOS** (Apple Silicon & Intel), **Linux** (`x86_64` / AMD64 & `aarch64` / ARM64 across Debian, Ubuntu, Fedora, RHEL, openSUSE, Arch, and Alpine/musl), **FreeBSD** (`x86_64` / `amd64`), **Windows** (`x64` & `ARM64`), and **Docker** (`linux/amd64` & `linux/arm64`).
-- **100% Safe Rust Core & Parsers:** Enforces `#![forbid(unsafe_code)]` across `stacy-core` and all protocol crates (`stacy-http`, `stacy-ftp`, `stacy-sftp`, `stacy-bt`, `stacy-metalink`, `stacy-rpc`).
+- **100% Safe Rust Core & Parsers:** Enforces `#![forbid(unsafe_code)]` across `stacy-core`, `stacy-cli`, and all protocol crates (`stacy-http`, `stacy-ftp`, `stacy-sftp`, `stacy-bt`, `stacy-metalink`, `stacy-rpc`).
 - **Unified Piece & Storage Engine:** Coordinates concurrent workers across protocols into a shared `PieceStore` bitmap with atomic `<target>.stacy` resume state, OS-native preallocation (`F_PREALLOCATE` / `fallocate` / NTFS allocation), bounded file descriptor pooling, and an optional in-memory write-coalescing cache (`--disk-cache`).
 - **Multi-Source & Hybrid Swarming:** Supports multi-mirror HTTP failover, Metalink chunk verification with automatic mirror failover, BEP-19 Web-Seeding, and hybrid HTTP/FTP + BitTorrent transfers (`-T`).
 - **`aria2`-Compatible JSON-RPC 2.0 Daemon:** Exposes HTTP `POST /jsonrpc` and WebSocket `GET /jsonrpc` with token/bearer auth (`--rpc-secret`), CORS (`--rpc-allow-origin-all`), `system.multicall`, dynamic `changeOption` throttling, and live WebSocket event notifications.
-- **Secure by Default:** Rejects path traversal in torrent file lists, Metalink filenames, and `Content-Disposition` headers; verifies TLS certificates and SSH `~/.ssh/known_hosts` by default; enforces BEP-27 private torrent rules (`private = 1`); and binds RPC to `127.0.0.1` unless `--rpc-listen-all` is specified.
+- **Secure by Default:** Rejects path traversal in torrent file lists, Metalink filenames, and `Content-Disposition` headers; verifies TLS certificates and SSH `known_hosts` by default; enforces BEP-27 private torrent rules (`private = 1`); and binds RPC to `127.0.0.1` unless `--rpc-listen-all` is specified.
+
+---
+
+## How `stacy` Compares to `aria2c`
+
+`stacy` preserves familiar `aria2c` CLI flags (`-x`, `-s`, `-j`, `-c`, `-d`, `-o`, `-i`, `-S`, `--select-file`, `--index-out`, `-T`), `.stacy` resume control files, and `aria2.*` / `stacy.*` JSON-RPC 2.0 daemon compatibility (for frontends like **AriaNg** and **`aria2p`**), while adding:
+
+- **Memory-Safe Rust (`#![forbid(unsafe_code)]`):** Built with `tokio` async I/O and `rustls` TLS across `stacy-core`, `stacy-cli`, and all protocol crates.
+- **Native SFTP (`sftp://`):** Built-in SSH/SFTP support with key auth (`--ssh-key`, `id_ed25519`, `id_ecdsa`, `id_rsa`), `ssh-agent` (Unix & Windows OpenSSH pipe / Pageant), `.netrc` credential lookup, and strict `known_hosts` verification by default.
+- **Validated TOML Config (`stacy.toml`):** Strictly typed, unknown-key-checked TOML configuration (with `SIGHUP` hot-reload in daemon mode) instead of `aria2.conf` files.
+- **Modern CLI & Container Ergonomics:** Built-in `--json` summary output, shell completion & man-page generation (`--generate-completions` for `bash`, `zsh`, `fish`, `powershell`; `--generate-man`), and a `--healthcheck` probe targeting `/healthz`.
 
 ---
 
@@ -51,7 +62,7 @@ Inspired by `aria2`, `stacy` unifies **HTTP(S)**, **FTP/FTPS**, **SFTP**, **BitT
 | :--- | :--- |
 | **HTTP / HTTPS** | Segmented `Range` downloads (`-s`, `-x`, `-k`), `HEAD` / `GET 0-0` probe, multi-mirror failover, redirects, `Content-Disposition` filename sanitization, `gzip`/`deflate`/`brotli`, `rustls` TLS, custom CA (`--ca-certificate`) & client PEM identity (`--certificate`), Basic/Bearer auth, `.netrc`, Netscape cookie load/save, HTTP/SOCKS5 proxy (`--all-proxy`), RFC 3230 `Digest` verification, and RFC 6249 `Link: rel=duplicate` mirrors. |
 | **FTP / FTPS** | Passive (`PASV`/`EPSV`) default and active mode (`--ftp-active`), `SIZE` & `MDTM`, segmented multi-connection transfers (`-s`, `-x`) with `.stacy` resume, `REST` offset resume, explicit TLS (`AUTH TLS`), implicit FTPS (`--ftps-implicit` / port `990`), and `.netrc` / `_netrc` / URI credentials. |
-| **SFTP** | SSH transport via `russh` + `russh-sftp` with explicit key (`--ssh-key`), `~/.ssh/id_ed25519` / `id_rsa`, `STACY_SSH_PASSPHRASE`, `ssh-agent` (Unix), and password auth; strict `~/.ssh/known_hosts` verification (`--no-ssh-strict-host-key` to disable); concurrent chunked transfers over multiplexed SFTP channels with `.stacy` resume. |
+| **SFTP** | SSH transport via `russh` + `russh-sftp` with explicit key (`--ssh-key`), `~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`, `STACY_SSH_PASSPHRASE`, `ssh-agent` (Unix & Windows OpenSSH pipe / Pageant), `.netrc` / `_netrc` (even with `sftp://user@host`), and password auth; strict `~/.ssh/known_hosts` (and `/etc/ssh/ssh_known_hosts` on Unix) verification (`--no-ssh-strict-host-key` to disable); concurrent chunked pipelined transfers over multiplexed SFTP channels with `MaxSessions` fallback, `.stacy` resume, and unsized streaming fallback. |
 | **BitTorrent** | Local `.torrent`, remote `.torrent` URLs (`--follow-torrent`), Magnet URIs with BEP-9/10 `ut_metadata`, HTTP(S) & UDP trackers (BEP-15) with multi-tracker tiers, IPv4 & IPv6 Mainline DHT (BEP-5/32) with persisted routing cache, PEX (`ut_pex`), Local Peer Discovery (`--disable-lpd`), BEP-6 Fast Extension, RC4 Message Stream Encryption (`--bt-encryption`), rarest-first & endgame piece selection, optimistic unchoking, BEP-19 Web-Seeding, hybrid `-T`, selective downloads (`-S`, `--select-file`, `--index-out`), seeding limits (`--seed-time`, `--seed-ratio`, `--bt-seed-unverified`), and strict BEP-27 private torrent isolation. |
 | **Metalink** | Metalink v4 (RFC 5854), v3.0, and Metalink/HTTP (RFC 6249); mirror ranking by location (`--metalink-location`), protocol (`--metalink-preferred-protocol`), OS (`--metalink-os`), language (`--metalink-language`), and priority; per-chunk & whole-file checksum validation (`sha-512`, `sha-256`, `sha-1`, `md5`) with automatic mirror failover; and `metalink:metaurl` BitTorrent fallback. |
 
@@ -82,16 +93,16 @@ brew install --build-from-source packaging/homebrew/stacy.rb
 
 ```sh
 # Replace VERSION and ARCH (amd64 or arm64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.0.4_amd64.deb"
-sudo apt install ./stacy_0.0.4_amd64.deb
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy_0.0.5_amd64.deb"
+sudo apt install ./stacy_0.0.5_amd64.deb
 ```
 
 - **Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (`.rpm`, `x86_64` & `aarch64`):**
 
 ```sh
 # Replace VERSION and ARCH (x86_64 or aarch64) from GitHub Releases
-curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.0.4-1.x86_64.rpm"
-sudo dnf install ./stacy-0.0.4-1.x86_64.rpm
+curl -fsSLO "https://github.com/IsmeetXD/Stacy/releases/latest/download/stacy-0.0.5-1.x86_64.rpm"
+sudo dnf install ./stacy-0.0.5-1.x86_64.rpm
 ```
 
 - **Arch Linux (`x86_64` & `aarch64`):**
@@ -218,21 +229,24 @@ stacy --generate-man > stacy.1
 
 ## Configuration (`stacy.toml`)
 
-By default, `stacy` loads settings from `$XDG_CONFIG_HOME/stacy/stacy.toml` or `~/.config/stacy/stacy.toml` on macOS/Linux, and `%APPDATA%\stacy\stacy.toml` (or `~/.config/stacy/stacy.toml`) on Windows. Override with `--conf-path` or skip with `--no-conf`. CLI flags always take precedence over config file values. In daemon mode (`--enable-rpc`) on Unix, sending `SIGHUP` reloads `stacy.toml` dynamically without restarting active jobs.
+By default, `stacy` loads settings from `$XDG_CONFIG_HOME/stacy/stacy.toml` (when absolute and non-empty) or `~/.config/stacy/stacy.toml` on macOS/Linux, and `%APPDATA%\stacy\stacy.toml` (or `~/.config/stacy/stacy.toml`) on Windows. Override with `--conf-path` (must exist and be readable) or skip with `--no-conf`. Unknown keys and invalid options are rejected at parse time, and CLI flags always take precedence over config file values. In daemon mode (`--enable-rpc`) on Unix, sending `SIGHUP` reloads `stacy.toml` asynchronously without restarting active jobs (and warns if non-hot-reloadable RPC bind/auth settings changed).
 
 ```toml
 dir = "/Users/alice/Downloads"
 split = 8
 max_connection_per_server = 8
+min_split_size = "1M"
 max_concurrent_downloads = 5
 max_download_limit = "0"
 max_upload_limit = "500K"
 disk_cache = "4M"
+max_open_files = 100
 check_certificate = true
 enable_dht = true
 bt_enable_lpd = true
 bt_encryption = "auto" # "auto" | "require" | "disable"
 seed_time = 0
+bt_seed_unverified = false
 follow_torrent = "true" # "true" | "mem" | "false"
 rpc_listen_port = 6800
 rpc_secret = "change-me"

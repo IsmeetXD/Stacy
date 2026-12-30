@@ -200,5 +200,67 @@ async fn test_cli_input_file_batch_and_missing_args_exit_code() {
     .unwrap();
     assert!(!bad_conf_out.status.success());
 
+    // Unknown key in stacy.toml fails cleanly with non-zero exit code
+    let unknown_conf = dir.join("unknown_stacy.toml");
+    std::fs::write(&unknown_conf, "rpc_secrets = \"typo\"\n").unwrap();
+    let unknown_conf_arg = unknown_conf.to_string_lossy().to_string();
+    let unknown_conf_out = tokio::task::spawn_blocking(move || {
+        Command::new(stacy_bin())
+            .args([
+                "--conf-path",
+                &unknown_conf_arg,
+                "https://example.com/never.bin",
+            ])
+            .output()
+            .expect("run stacy unknown config key")
+    })
+    .await
+    .unwrap();
+    assert!(!unknown_conf_out.status.success());
+
+    // Missing explicit --conf-path fails cleanly instead of silently falling back to defaults
+    let missing_conf_arg = dir
+        .join("does_not_exist.toml")
+        .to_string_lossy()
+        .to_string();
+    let missing_conf_out = tokio::task::spawn_blocking(move || {
+        Command::new(stacy_bin())
+            .args([
+                "--conf-path",
+                &missing_conf_arg,
+                "https://example.com/never.bin",
+            ])
+            .output()
+            .expect("run stacy missing explicit config")
+    })
+    .await
+    .unwrap();
+    assert!(!missing_conf_out.status.success());
+
+    // Completions and man page utility commands succeed cleanly
+    let man_out = tokio::task::spawn_blocking(|| {
+        Command::new(stacy_bin())
+            .arg("--generate-man")
+            .output()
+            .expect("run stacy --generate-man")
+    })
+    .await
+    .unwrap();
+    assert!(man_out.status.success());
+    assert!(String::from_utf8_lossy(&man_out.stdout).contains(".TH STACY 1"));
+
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let comp_out = tokio::task::spawn_blocking(move || {
+            Command::new(stacy_bin())
+                .args(["--generate-completions", shell])
+                .output()
+                .expect("run stacy --generate-completions")
+        })
+        .await
+        .unwrap();
+        assert!(comp_out.status.success(), "completions failed for {shell}");
+        assert!(!comp_out.stdout.is_empty());
+    }
+
     let _ = std::fs::remove_dir_all(dir);
 }

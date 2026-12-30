@@ -148,9 +148,11 @@ pub(crate) fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stac
         opts.allocation_mode = alloc.into();
     }
     if let Some(ref dc) = cli.disk_cache {
-        opts.disk_cache_bytes = parse_speed_limit(dc)
-            .ok_or_else(|| stacy_core::StacyError::Config(format!("Invalid disk-cache: {dc}")))?
-            as usize;
+        let bytes = parse_speed_limit(dc)
+            .ok_or_else(|| stacy_core::StacyError::Config(format!("Invalid disk-cache: {dc}")))?;
+        opts.disk_cache_bytes = usize::try_from(bytes).map_err(|_| {
+            stacy_core::StacyError::Config(format!("disk-cache exceeds platform limit: {dc}"))
+        })?;
     }
     if cli.ftp_active {
         opts.ftp_pasv = false;
@@ -203,6 +205,11 @@ pub(crate) fn apply_cli_overrides(opts: &mut TransferOptions, cli: &Cli) -> stac
         opts.seed_time_secs = Some(st);
     }
     if let Some(sr) = cli.seed_ratio {
+        if !sr.is_finite() || sr < 0.0 {
+            return Err(stacy_core::StacyError::Config(format!(
+                "Invalid --seed-ratio '{sr}': must be a finite non-negative number"
+            )));
+        }
         opts.seed_ratio = Some(sr);
     }
     if cli.bt_seed_unverified {

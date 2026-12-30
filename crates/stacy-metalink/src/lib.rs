@@ -12,7 +12,7 @@ use stacy_core::{
     StacyError, TransferOptions, sanitize_relative_path,
 };
 use stacy_ftp::{download_ftp, download_ftp_range};
-use stacy_http::{build_client, download_http, download_range, download_to_memory};
+use stacy_http::{build_client_async, download_http, download_range, download_to_memory};
 use stacy_sftp::{download_sftp, download_sftp_range};
 use tokio::sync::Mutex;
 use url::Url;
@@ -262,7 +262,7 @@ async fn download_chunked_mirrors(
         return Ok(());
     }
 
-    let client = build_client(&options.into())?;
+    let client = build_client_async(&options.into()).await?;
     let limiter = progress.dl_limiter();
     if options.max_download_limit > 0 && limiter.bytes_per_sec() == 0 {
         limiter.set_rate(options.max_download_limit);

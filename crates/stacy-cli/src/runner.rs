@@ -5,7 +5,7 @@ use stacy_core::{
     TransferOptions,
 };
 use stacy_ftp::download_ftp;
-use stacy_http::{build_client, download_http_with_probe, probe_url};
+use stacy_http::{build_client_async, download_http_with_probe, probe_url};
 use stacy_metalink::{download_metalink, parse_metalink};
 use stacy_sftp::download_sftp;
 use url::Url;
@@ -108,7 +108,7 @@ async fn run_http_or_meta(
     options: &TransferOptions,
     progress: &ProgressHandle,
 ) -> Result<()> {
-    let client = build_client(&options.into())?;
+    let client = build_client_async(&options.into()).await?;
     let mut cancel_rx = progress.cancel_receiver();
     let probe = tokio::select! {
         _ = cancel_rx.changed() => return Err(StacyError::Cancelled),

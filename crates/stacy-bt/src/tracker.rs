@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rand::RngExt;
 use stacy_core::{Result, StacyError, TransferOptions};
-use stacy_http::build_client;
+use stacy_http::build_client_async;
 use tokio::net::UdpSocket;
 use url::Url;
 
@@ -99,7 +99,7 @@ async fn announce_http(
     event: TrackerEvent,
     options: &TransferOptions,
 ) -> Result<TrackerResponse> {
-    let client = build_client(&options.into())?;
+    let client = build_client_async(&options.into()).await?;
     let sep = if url.query().is_some() { "&" } else { "?" };
     let mut full = format!(
         "{url}{sep}info_hash={}&peer_id={}&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&compact=1&numwant=80",

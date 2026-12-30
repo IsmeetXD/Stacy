@@ -141,12 +141,24 @@ fn build_client_with_mode(
         .map_err(|e| StacyError::Protocol(format!("Failed to build HTTP client: {e}")))
 }
 
+const MAX_IN_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn build_client(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
     build_client_with_mode(options, false, None)
 }
 
 pub fn build_http1_client(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
     build_client_with_mode(options, true, None)
+}
+
+pub async fn build_client_async(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
+    let preloaded = PreparedTls::load(options.ca_certificate, options.client_cert).await?;
+    build_client_with_mode(options, false, Some(&preloaded))
+}
+
+async fn build_http1_client_async(options: &TransferOptionsProxyRef<'_>) -> Result<Client> {
+    let preloaded = PreparedTls::load(options.ca_certificate, options.client_cert).await?;
+    build_client_with_mode(options, true, Some(&preloaded))
 }
 
 pub struct TransferOptionsProxyRef<'a> {
@@ -234,8 +246,9 @@ pub async fn probe_url(
                 };
                 tokio::time::sleep(compute_retry_delay(attempt + 1, retry_after)).await;
                 // Switch to a fresh HTTP/1.1 client on retry to bypass stalled HTTP/2 or pooled sockets.
-                active_client =
-                    build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
+                active_client = build_http1_client_async(&options.into())
+                    .await
+                    .unwrap_or_else(|_| client.clone());
             }
         }
     }
@@ -680,8 +693,9 @@ async fn send_get_with_retries(
         } else {
             tokio::time::sleep(delay).await;
         }
-        active_client =
-            build_http1_client(&options.into()).unwrap_or_else(|_| initial_client.clone());
+        active_client = build_http1_client_async(&options.into())
+            .await
+            .unwrap_or_else(|_| initial_client.clone());
     }
     unreachable!("loop always returns on attempt >= max_attempts")
 }
@@ -690,7 +704,7 @@ pub async fn download_to_memory(
     url: &Url,
     options: &stacy_core::TransferOptions,
 ) -> Result<(Vec<u8>, HttpProbe)> {
-    let client = build_client(&options.into())?;
+    let client = build_client_async(&options.into()).await?;
     download_to_memory_with_client(&client, url, options).await
 }
 
@@ -702,11 +716,30 @@ pub async fn download_to_memory_with_client(
     let resp = send_get_with_retries(client, url, options, false, None).await?;
     save_response_cookies_async(&resp, options.save_cookies.as_deref()).await;
     let probe = extract_probe(&resp);
-    let data = resp
-        .bytes()
+    if let Some(cl) = probe.total_length
+        && cl > MAX_IN_MEMORY_BYTES as u64
+    {
+        return Err(StacyError::Protocol(format!(
+            "In-memory download size ({cl} bytes) exceeds limit ({MAX_IN_MEMORY_BYTES} bytes)"
+        )));
+    }
+    let io_timeout = Duration::from_secs(options.timeout_secs.max(1));
+    let mut data = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = tokio::time::timeout(io_timeout, stream.next())
         .await
-        .map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
-    Ok((data.to_vec(), probe))
+        .map_err(|_| StacyError::Protocol("HTTP in-memory read timed out".to_string()))?
+    {
+        let part =
+            chunk.map_err(|e| StacyError::Protocol(format!("Failed reading HTTP body: {e}")))?;
+        if data.len().saturating_add(part.len()) > MAX_IN_MEMORY_BYTES {
+            return Err(StacyError::Protocol(format!(
+                "In-memory download exceeded limit ({MAX_IN_MEMORY_BYTES} bytes)"
+            )));
+        }
+        data.extend_from_slice(&part);
+    }
+    Ok((data, probe))
 }
 
 pub async fn download_http(
@@ -731,7 +764,7 @@ pub async fn download_http_with_probe(
     }
     let client = match client {
         Some(c) => c,
-        None => build_client(&options.into())?,
+        None => build_client_async(&options.into()).await?,
     };
 
     let mut cancel_rx = progress.cancel_receiver();
@@ -1256,7 +1289,9 @@ async fn stream_download(
             _ = cancel_rx.changed() => return Err(StacyError::Cancelled),
             _ = tokio::time::sleep(delay) => {}
         }
-        active_client = build_http1_client(&options.into()).unwrap_or_else(|_| client.clone());
+        active_client = build_http1_client_async(&options.into())
+            .await
+            .unwrap_or_else(|_| client.clone());
     }
     unreachable!("loop always returns when attempt >= options.retries")
 }

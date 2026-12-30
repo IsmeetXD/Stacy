@@ -50,7 +50,7 @@ impl PieceLayout {
         if self.total_length == 0 {
             return 0;
         }
-        self.total_length.div_ceil(self.piece_length) as usize
+        usize::try_from(self.total_length.div_ceil(self.piece_length.max(1))).unwrap_or(usize::MAX)
     }
 
     pub fn piece_range(&self, index: usize) -> Option<(u64, u64)> {
@@ -340,6 +340,7 @@ impl PieceStore {
         let state: StacyControlFile = serde_json::from_slice(raw)
             .map_err(|e| StacyError::Config(format!("Invalid .stacy resume file: {e}")))?;
         if state.version != 1
+            || state.piece_length == 0
             || state.total_length != self.layout.total_length
             || state.piece_length != self.layout.piece_length
             || state.completed.len() != self.statuses.len()

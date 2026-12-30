@@ -11,6 +11,7 @@ mod ui;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,10 +27,10 @@ use crate::config::{apply_file_config, default_config_path, load_file_config};
 use crate::docs::{render_commands, render_completions, render_man_page};
 use crate::overrides::{apply_cli_overrides, classify_target, expand_tilde, read_input_targets};
 use crate::runner::StacyRunner;
-use crate::signals::{install_shutdown_signals, install_sighup_reload};
+use crate::signals::{RpcDaemonStaticConfig, install_shutdown_signals, install_sighup_reload};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -44,7 +45,7 @@ async fn main() {
             1
         }
     };
-    std::process::exit(code);
+    ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
 }
 
 async fn run(cli: Cli) -> stacy_core::Result<i32> {
@@ -61,11 +62,18 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
         return Ok(0);
     }
 
+    if cli.healthcheck
+        && let Some(port) = cli.rpc_listen_port
+    {
+        return Ok(run_healthcheck(port).await);
+    }
+
     let mut options = TransferOptions::default();
     let mut cfg_rpc_port = None;
     let mut rpc_listen_all = cli.rpc_listen_all;
     let mut rpc_secret = cli.rpc_secret.clone();
     let mut rpc_allow_origin_all = cli.rpc_allow_origin_all;
+    let explicit_conf = cli.conf_path.is_some();
     let cfg_path = if cli.no_conf {
         None
     } else {
@@ -75,8 +83,15 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
             .or_else(default_config_path)
     };
 
+    let mut initial_rpc_cfg = RpcDaemonStaticConfig {
+        rpc_listen_port: None,
+        rpc_listen_all: None,
+        rpc_secret: None,
+        rpc_allow_origin_all: None,
+    };
     if let Some(ref cp) = cfg_path {
-        let cfg = load_file_config(cp)?;
+        let cfg = load_file_config(cp, explicit_conf)?;
+        initial_rpc_cfg = RpcDaemonStaticConfig::from(&cfg);
         apply_file_config(&mut options, &cfg)?;
         cfg_rpc_port = cfg.rpc_listen_port;
         if !rpc_listen_all && let Some(all) = cfg.rpc_listen_all {
@@ -165,6 +180,7 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
             Arc::clone(&shared_opts),
             Arc::clone(&manager),
             cli.clone(),
+            initial_rpc_cfg,
         );
         serve_rpc_with_shared_options(
             Arc::clone(&manager),
@@ -236,31 +252,77 @@ async fn run(cli: Cli) -> stacy_core::Result<i32> {
 }
 
 async fn run_healthcheck(port: u16) -> i32 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = std::time::Duration::from_secs(2);
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await
-    else {
-        return 1;
-    };
-    let req =
-        format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return 1;
-    }
-    let mut buf = [0u8; 256];
-    match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-                0
-            } else {
-                1
-            }
+    let addrs = [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+    ];
+    for addr in addrs {
+        if probe_healthz(addr, Duration::from_secs(2)).await {
+            return 0;
         }
-        _ => 1,
     }
+    1
+}
+
+async fn probe_healthz(addr: SocketAddr, timeout: Duration) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(addr)).await
+    else {
+        return false;
+    };
+    let host_hdr = if addr.is_ipv6() {
+        format!("[{}]:{}", addr.ip(), addr.port())
+    } else {
+        addr.to_string()
+    };
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+
+    const MAX_HEALTHZ_RESP: usize = 4096;
+    let mut resp = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    loop {
+        let Ok(read_res) = tokio::time::timeout_at(deadline, stream.read(&mut buf)).await else {
+            return is_healthz_response_ok(&resp).unwrap_or(false);
+        };
+        match read_res {
+            Ok(0) => return is_healthz_response_ok(&resp).unwrap_or(false),
+            Ok(n) => {
+                let take = n.min(MAX_HEALTHZ_RESP - resp.len());
+                resp.extend_from_slice(&buf[..take]);
+                if let Some(valid) = is_healthz_response_ok(&resp) {
+                    return valid;
+                }
+                if resp.len() >= MAX_HEALTHZ_RESP {
+                    return false;
+                }
+            }
+            Err(_) => return is_healthz_response_ok(&resp).unwrap_or(false),
+        }
+    }
+}
+
+fn is_healthz_response_ok(resp: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(resp).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return Some(false);
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
 }
 
 fn handle_show_files(targets: &[String]) -> stacy_core::Result<i32> {
@@ -559,5 +621,35 @@ mod tests {
         if let Some(home) = stacy_core::home_dir() {
             assert_eq!(opts.dir, home.join("Downloads"));
         }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_verifies_ok_json_and_rejects_unhealthy_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+        assert!(probe_healthz(addr, Duration::from_secs(2)).await);
+
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = bad_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\nnot-stacy").await;
+            let _ = sock.shutdown().await;
+        });
+        assert!(!probe_healthz(bad_addr, Duration::from_secs(2)).await);
     }
 }

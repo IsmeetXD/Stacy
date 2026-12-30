@@ -830,14 +830,14 @@ fn apply_rpc_options(
     if let Some(split) = map.get("split").and_then(|v| {
         v.as_str()
             .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| v.as_u64().map(|n| n as usize))
+            .or_else(|| v.as_u64().map(|n| usize::try_from(n).unwrap_or(64)))
     }) {
         opts.split = split.clamp(1, 64);
     }
     if let Some(conn) = map.get("max-connection-per-server").and_then(|v| {
         v.as_str()
             .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| v.as_u64().map(|n| n as usize))
+            .or_else(|| v.as_u64().map(|n| usize::try_from(n).unwrap_or(64)))
     }) {
         opts.max_connection_per_server = conn.clamp(1, 64);
     }
@@ -872,23 +872,27 @@ fn parse_keys_filter(val: Option<&Value>) -> Option<Vec<String>> {
     if keys.is_empty() { None } else { Some(keys) }
 }
 
-fn parse_slice_args(params: &[Value]) -> (isize, usize) {
-    let offset = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+fn parse_slice_args(params: &[Value]) -> (i64, usize) {
+    let offset = params.first().and_then(|v| v.as_i64()).unwrap_or(0);
     let num = params
         .get(1)
         .and_then(|v| v.as_u64())
-        .unwrap_or(usize::MAX as u64) as usize;
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX);
     (offset, num)
 }
 
-fn slice_snapshots(list: &[JobSnapshot], offset: isize, num: usize) -> Vec<JobSnapshot> {
+fn slice_snapshots(list: &[JobSnapshot], offset: i64, num: usize) -> Vec<JobSnapshot> {
     if list.is_empty() || num == 0 {
         return Vec::new();
     }
     let start = if offset < 0 {
-        list.len().saturating_sub(offset.unsigned_abs())
+        let abs = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+        list.len().saturating_sub(abs)
     } else {
-        (offset as usize).min(list.len())
+        usize::try_from(offset as u64)
+            .unwrap_or(usize::MAX)
+            .min(list.len())
     };
     list.iter().skip(start).take(num).cloned().collect()
 }

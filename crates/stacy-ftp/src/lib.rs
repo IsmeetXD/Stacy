@@ -8,7 +8,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
-use rustls_platform_verifier::ConfigVerifierExt;
+use rustls_platform_verifier::BuilderVerifierExt;
 use stacy_core::{
     DiskBackend, PieceLayout, PieceStore, ProgressHandle, RateLimiter, Result, StacyError,
     TransferOptions, filename_from_url, lookup_default_netrc, lookup_netrc_file, percent_decode,
@@ -280,31 +280,38 @@ impl ServerCertVerifier for NoCertVerifier {
     }
 }
 
-fn build_ftps_tls_config(options: &TransferOptions) -> Result<rustls::ClientConfig> {
-    if !options.check_certificate {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| StacyError::Config(format!("FTPS TLS config failed: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerifier));
-        return if let Some(ref cert_path) = options.client_cert {
-            let pem = std::fs::read(cert_path)?;
-            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| StacyError::Config(format!("Invalid FTPS client cert PEM: {e}")))?;
-            let key = PrivateKeyDer::from_pem_slice(&pem)
-                .map_err(|e| StacyError::Config(format!("Invalid FTPS client key PEM: {e}")))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| StacyError::Config(format!("FTPS client auth config failed: {e}")))
-        } else {
-            Ok(builder.with_no_client_auth())
-        };
-    }
+const MAX_FTP_RANGE_BYTES: usize = 128 * 1024 * 1024;
 
-    if let Some(ref ca_path) = options.ca_certificate {
-        let pem = std::fs::read(ca_path)?;
+async fn finish_ftps_client_auth(
+    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    client_cert: Option<&Path>,
+) -> Result<rustls::ClientConfig> {
+    if let Some(cert_path) = client_cert {
+        let pem = tokio::fs::read(cert_path).await?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| StacyError::Config(format!("Invalid FTPS client cert PEM: {e}")))?;
+        let key = PrivateKeyDer::from_pem_slice(&pem)
+            .map_err(|e| StacyError::Config(format!("Invalid FTPS client key PEM: {e}")))?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| StacyError::Config(format!("FTPS client auth config failed: {e}")))
+    } else {
+        Ok(builder.with_no_client_auth())
+    }
+}
+
+async fn build_ftps_tls_config(options: &TransferOptions) -> Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let base = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| StacyError::Config(format!("FTPS TLS config failed: {e}")))?;
+
+    let wants_client_cert = if !options.check_certificate {
+        base.dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+    } else if let Some(ref ca_path) = options.ca_certificate {
+        let pem = tokio::fs::read(ca_path).await?;
         let mut store = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert = cert.map_err(|e| StacyError::Config(format!("Invalid FTPS CA PEM: {e}")))?;
@@ -312,28 +319,13 @@ fn build_ftps_tls_config(options: &TransferOptions) -> Result<rustls::ClientConf
                 .add(cert)
                 .map_err(|e| StacyError::Config(format!("Invalid FTPS CA cert: {e}")))?;
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| StacyError::Config(format!("FTPS TLS config failed: {e}")))?
-            .with_root_certificates(store);
-        return if let Some(ref cert_path) = options.client_cert {
-            let cpem = std::fs::read(cert_path)?;
-            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cpem)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| StacyError::Config(format!("Invalid FTPS client cert PEM: {e}")))?;
-            let key = PrivateKeyDer::from_pem_slice(&cpem)
-                .map_err(|e| StacyError::Config(format!("Invalid FTPS client key PEM: {e}")))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| StacyError::Config(format!("FTPS client auth config failed: {e}")))
-        } else {
-            Ok(builder.with_no_client_auth())
-        };
-    }
+        base.with_root_certificates(store)
+    } else {
+        base.with_platform_verifier()
+            .map_err(|e| StacyError::Config(format!("FTPS TLS init failed: {e}")))?
+    };
 
-    rustls::ClientConfig::with_platform_verifier()
-        .map_err(|e| StacyError::Config(format!("FTPS TLS init failed: {e}")))
+    finish_ftps_client_auth(wants_client_cert, options.client_cert.as_deref()).await
 }
 
 async fn connect_ftps_stream(
@@ -343,7 +335,7 @@ async fn connect_ftps_stream(
     implicit: bool,
     options: &TransferOptions,
 ) -> Result<AsyncRustlsFtpStream> {
-    let tls_config = build_ftps_tls_config(options)?;
+    let tls_config = build_ftps_tls_config(options).await?;
     let connector =
         AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(Arc::new(tls_config)));
     if implicit {
@@ -685,9 +677,15 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
 
     loop {
         let (idx, offset, len) = *cur;
-        let mut piece_data = Vec::with_capacity(len as usize);
-        while (piece_data.len() as u64) < len {
-            let need = ((len as usize) - piece_data.len()).min(buf.len());
+        let len_usize = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= MAX_FTP_RANGE_BYTES)
+            .ok_or_else(|| {
+                StacyError::Protocol(format!("FTP piece {idx} length {len} exceeds bound"))
+            })?;
+        let mut piece_data = Vec::with_capacity(len_usize);
+        while piece_data.len() < len_usize {
+            let need = (len_usize - piece_data.len()).min(buf.len());
             let read_res = tokio::select! {
                 _ = cancel_rx.changed() => {
                     store.lock().await.mark_missing(idx);
@@ -705,7 +703,7 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
             piece_data.extend_from_slice(&buf[..n]);
         }
 
-        if piece_data.len() as u64 != len {
+        if piece_data.len() != len_usize {
             store.lock().await.mark_missing(idx);
             return Err(StacyError::Protocol(format!(
                 "Short FTP read on piece {idx}: expected {len}, got {}",
@@ -713,7 +711,10 @@ async fn stream_contiguous_ftp_pieces<T: TokioTlsStream + Send>(
             )));
         }
 
-        disk.write_at_async(offset, piece_data).await?;
+        if let Err(e) = disk.write_at_async(offset, piece_data).await {
+            store.lock().await.mark_missing(idx);
+            return Err(e);
+        }
 
         let maybe_json = {
             let mut guard = store.lock().await;
@@ -898,10 +899,21 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
         .await
         .map_err(|e| StacyError::Protocol(format!("FTP RETR failed: {e}")))?;
 
-    let mut out = Vec::with_capacity(len as usize);
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let len_usize = usize::try_from(len)
+        .ok()
+        .filter(|&n| n <= MAX_FTP_RANGE_BYTES)
+        .ok_or_else(|| {
+            StacyError::Protocol(format!(
+                "FTP range length ({len} bytes) exceeds limit ({MAX_FTP_RANGE_BYTES} bytes)"
+            ))
+        })?;
+    let mut out = Vec::with_capacity(len_usize.min(1024 * 1024));
     let mut buf = vec![0u8; 32 * 1024];
-    while (out.len() as u64) < len {
-        let need = ((len as usize) - out.len()).min(buf.len());
+    while out.len() < len_usize {
+        let need = (len_usize - out.len()).min(buf.len());
         let n = tokio::time::timeout(timeout, data_stream.read(&mut buf[..need]))
             .await
             .map_err(|_| StacyError::Protocol("FTP range read timed out".to_string()))??;
@@ -911,7 +923,7 @@ async fn read_range_from_stream<T: TokioTlsStream + Send>(
         out.extend_from_slice(&buf[..n]);
     }
     drop(data_stream);
-    if out.len() as u64 != len {
+    if out.len() != len_usize {
         return Err(StacyError::Protocol(format!(
             "Short FTP range read: expected {len}, got {}",
             out.len()
